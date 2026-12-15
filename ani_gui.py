@@ -904,6 +904,8 @@ class App(tk.Tk):
         self.open_detail(m)  # refresh the star on the show page itself
 
     def open_detail(self, m):
+        self.dgen += 1  # invalidates any in-flight hero/thumbnail fetch from the page being replaced
+        dgen = self.dgen
         self.open_show = m
         h = self.hist.get(str(m["id"]))
         self.cur = (m, resume_ep(m, h))
@@ -915,9 +917,9 @@ class App(tk.Tk):
         fc = FlowCanvas(self.detail_host, tile_w=0, gap=14, vertical=True)
         fc.pack(fill="both", expand=True)
         self.detail_host.pack(fill="both", expand=True)
-        self._build_header(fc.header, m, h)
+        self._build_header(fc.header, m, h, dgen)
         self.update_idletasks()
-        self._build_tiles(fc, m, h, self._real_count(m))
+        self._build_tiles(fc, m, h, self._real_count(m), dgen)
 
     def _real_count(self, m):
         """Cached real released-episode count for an airing show (None if AniList already gave a firm total, or we
@@ -943,16 +945,36 @@ class App(tk.Tk):
         if self.open_show and self.open_show["id"] == m["id"]:
             self._refresh_tiles()
 
-    def _build_header(self, parent, m, h):
+    def _on_hero(self, data):
+        dgen, pil, m, title, w = data
+        if dgen != self.dgen:
+            return  # user moved to a different show's page before the poster arrived
+        self.hero = ImageTk.PhotoImage(hero_image(pil, m, title, w))
+        self.hero_label.configure(image=self.hero)
+
+    def _build_header(self, parent, m, h, dgen):
         title = m["title"]["english"] or m["title"]["romaji"]
         Pill(parent, "←  Back", self._show_browse, style="ghost").pack(anchor="w", pady=(0, 14))
 
         self.update_idletasks()
         w = max(760, parent.winfo_width() or self.winfo_width() - 48)
         idx = next((i for i, it in enumerate(self.items) if it["id"] == m["id"]), None)
-        pil = self.pils[idx] if idx is not None and idx < len(self.pils) and self.pils[idx] else cover(m)
+        pil = self.pils[idx] if idx is not None and idx < len(self.pils) and self.pils[idx] else None
+        if pil is None:
+            # not already cached from the browse grid (e.g. opened straight from Continue Watching): don't block
+            # the UI thread on a network fetch here, show a placeholder and swap the real poster in once it lands.
+            pil = Image.new("RGB", (W, H), SURF2)
+
+            def job():
+                try:
+                    real_pil = cover(m)
+                except Exception:
+                    return
+                Q.put(("hero", None, (dgen, real_pil, m, title, w)))
+            self.pool.submit(job)
         self.hero = ImageTk.PhotoImage(hero_image(pil, m, title, w))
-        tk.Label(parent, image=self.hero, bg=BG, bd=0).pack(fill="x")
+        self.hero_label = tk.Label(parent, image=self.hero, bg=BG, bd=0)
+        self.hero_label.pack(fill="x")
 
         row = tk.Frame(parent, bg=BG)
         row.pack(fill="x", pady=(16, 4))
@@ -974,15 +996,13 @@ class App(tk.Tk):
         self.status.pack(anchor="w", pady=(0, 10))
         tk.Label(parent, text="EPISODES", bg=BG, fg=DIM, font=("Segoe UI Semibold", 10)).pack(anchor="w", pady=(4, 10))
 
-    def _build_tiles(self, fc, m, h, real=None):
+    def _build_tiles(self, fc, m, h, real, dgen):
         watched = set(h["watched"]) if h else set()
         next_ep = self.cur[1]
         self.update_idletasks()
         w = max(420, fc.winfo_width() or self.winfo_width() - 48)
         count = episode_count(m, h, real)
 
-        self.dgen += 1
-        dgen = self.dgen
         self.ep_rows = {}
         frames = []
         for n in range(1, count + 1):
