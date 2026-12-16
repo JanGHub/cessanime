@@ -1,9 +1,10 @@
-"""ani_gui: desktop window for ani-cli. Search/trending via AniList, play/download/continue via ani-cli + mpv.
+"""CessAnime: desktop window for watching anime. Search/trending via AniList, streams from ani-cli's source, player mpv.
 Click a poster to open its page with every episode as a tile. Remembers last episode + watched episodes
 in ani_gui_history.json.
 Run: python ani_gui.py   (needs ani-cli, Git for Windows, Pillow)"""
-import ctypes, io, json, os, queue, re, shutil, subprocess, tempfile, textwrap, threading, time, tkinter as tk, urllib.request
+import base64, ctypes, io, json, os, queue, re, shutil, subprocess, tempfile, textwrap, threading, time, tkinter as tk, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 from tkinter import ttk
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageTk
@@ -20,7 +21,8 @@ ANI = shutil.which("ani-cli.cmd") or shutil.which("ani-cli")
 # git.exe is only a shim, so the location of git.exe itself says nothing).
 GIT = Path(subprocess.check_output(["git", "--exec-path"], text=True, creationflags=subprocess.CREATE_NO_WINDOW).strip()).parents[2]
 BASH = str(GIT / "usr" / "bin" / "bash.exe")
-ENV = {**os.environ, "PATH": f"{GIT}/mingw64/bin;{GIT}/usr/bin;" + os.environ["PATH"]}
+# Without a UTF-8 locale, sed needs over 30 s for the episode list of a 500-episode show (and minutes for One Piece).
+ENV = {**os.environ, "LC_ALL": "C.UTF-8", "PATH": f"{GIT}/mingw64/bin;{GIT}/usr/bin;" + os.environ["PATH"]}
 # The scoop shim's first line is "@rem <path to the real ani-cli script>". Calling bash on it directly skips cmd.exe,
 # which mangled titles containing : ' ( ) and similar.
 SCRIPT = open(ANI, encoding="utf-8", errors="replace").readline().split(None, 1)[1].strip() if ANI else None
@@ -29,21 +31,41 @@ Q = queue.Queue()  # worker threads -> UI thread
 HIST_FILE = Path(__file__).with_name("ani_gui_history.json")
 MARK_FILE = Path(__file__).with_name("ani_gui_bookmarks.json")
 CACHE = Path(__file__).with_name("cache")  # covers + last trending list, so the next start is instant
+DOWNLOADS = Path.home() / "Downloads" / "CessAnime"
 WATCHED_PCT = 80  # an episode counts as watched when mpv is closed at >= this percent
 
 QUERY = """query($q:String,$s:[MediaSort]){Page(perPage:30){media(search:$q,type:ANIME,sort:$s){
-id title{romaji english} episodes averageScore coverImage{large} description(asHtml:false)}}}"""
+id idMal status title{romaji english} episodes averageScore coverImage{large} description(asHtml:false)}}}"""
 
 
 def load_json(path):
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}  # first run or unreadable file: start empty rather than crash
+    for _ in range(10):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict):
+                return data
+        except FileNotFoundError:
+            return {}  # first run
+        except PermissionError:  # another program has it open for a moment
+            time.sleep(0.2)
+            continue
+        except ValueError:
+            pass
+        os.replace(path, f"{path}.{int(time.time())}.bad")  # damaged: start empty, but the next save must not wipe it
+        return {}
+    raise RuntimeError(f"{path} is in use by another program.")  # starting empty here would overwrite it
 
 
 def save_json(path, data):
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp = Path(f"{path}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    for i in range(10):
+        try:
+            return os.replace(tmp, path)  # all or nothing: a crash or full disk while writing can't damage the old file
+        except PermissionError:
+            if i == 9:
+                raise
+            time.sleep(0.05)
 
 
 def trending_cache():  # (read, write) pair for App.load
@@ -65,9 +87,9 @@ def ranges(nums):  # [1,2,3,5] -> "1-3, 5"
     return ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in out)
 
 
-def resume_ep(m, h):
+def resume_ep(m, h, real=None):
     """The episode to open a show's page on: next unwatched one, or 1 if never started."""
-    eps = m["episodes"] or 9999
+    eps = real or m["episodes"] or 9999
     if not h:
         return 1
     return min(h["last"] + 1 if h["last"] in h["watched"] else h["last"], eps)
@@ -76,10 +98,10 @@ def resume_ep(m, h):
 def episode_count(m, h, real=None):
     """How many episode tiles to show. AniList sometimes doesn't know the total for an airing show (episodes=None);
     use the real released count once ani-cli has told us (see latest_real_episode), else a rough guess until then."""
+    if real is not None:
+        return min(real, m["episodes"] or real)
     if m["episodes"]:
         return m["episodes"]
-    if real:
-        return real
     last = h["last"] if h else 0
     return max(12, last + 1)
 
@@ -148,45 +170,128 @@ def fallback_thumb(poster, n):
     return poster.crop((0, y0, pw, y0 + ch))
 
 
-def run_ani(args):
-    """Download / ani-cli's own menu: these need a visible console."""
-    subprocess.Popen([BASH, SCRIPT, *args], creationflags=subprocess.CREATE_NEW_CONSOLE, env=ENV)
-
-
-# Playing takes two steps: ani-cli looks the stream up (~6 s, the slow part), then mpv opens it (~1 s). The window does the
-# lookup ahead of time (App._prefetch), so Play only has to start mpv. For the lookup, ani-cli runs this script in place of
-# mpv: it receives the final player arguments (referrer, subtitles, link) and prints them instead of playing.
+# Playing takes two steps: look the stream up, then open it in mpv. The window does the lookup ahead of time (App._prefetch),
+# so Play only has to start mpv. stream() asks the player site ani-cli uses directly, by the show's MyAnimeList id: always
+# the right season, in well under a second. If that doesn't work, ani-cli looks it up by title (resolve): it runs this
+# script in place of mpv, which prints the final player arguments (referrer, subtitles, link) instead of playing.
 CAPTURE = Path(tempfile.gettempdir()) / "ani_gui_mpv_capture.sh"  # the name must contain "mpv" so ani-cli treats it as mpv
-CAPTURE_SRC = b'#!/usr/bin/env bash\necho "@@ANIARGS@@"\nfor a in "$@"; do echo "$a"; done\n'
+CAPTURE_SRC = b'#!/usr/bin/env bash\nprintf "@@ANIARGS@@"\nprintf "%s\\0" "$@"\n'
 MPV = shutil.which("mpv") or "mpv"
 READY_TTL = 600  # seconds a looked-up stream link is trusted before it is looked up again
 
 
 def resolve(title, ep, dub):
     """-> the mpv arguments for an episode without playing it. Raises RuntimeError with ani-cli's message on failure."""
-    if not CAPTURE.exists():
+    if not CAPTURE.exists() or CAPTURE.read_bytes() != CAPTURE_SRC:
         CAPTURE.write_bytes(CAPTURE_SRC)
     env = {**ENV, "ANI_CLI_PLAYER": "/tmp/" + CAPTURE.name, "ANI_CLI_NO_DETACH": "1", "ANI_CLI_EXIT_AFTER_PLAY": "1",
            "ANI_CLI_LOG": "0", "ANI_CLI_HIST_DIR": "/tmp/ani_gui_hist"}  # own history dir: a lookup is not a watch
-    # shortcut: -S 1 uses ani-cli's first search hit for the romaji title, may be a sibling season; upgrade = pick from ani-cli's own list.
-    p = subprocess.run([BASH, SCRIPT, "-S", "1", "-e", str(ep), *(["--dub"] if dub else []), title], capture_output=True,
-                       text=True, stdin=subprocess.DEVNULL, env=env, creationflags=subprocess.CREATE_NO_WINDOW,
-                       encoding="utf-8", errors="replace", timeout=120)
-    _, found, tail = p.stdout.partition("@@ANIARGS@@")
+    # shortcut: -S 1 is the first search hit, may be a sibling season, and ani-cli 5.1 leaves out separate sound; only matters
+    # when stream() can't do it. Upgrade = compare titles with ani-cli's result list.
+    p = subprocess.run([BASH, SCRIPT, "-S", "1", "-e", str(ep), *(["--dub"] if dub else []),
+                        urllib.parse.quote_plus(title)], capture_output=True,  # ani-cli puts it into the search link as is
+                       stdin=subprocess.DEVNULL, env=env, creationflags=subprocess.CREATE_NO_WINDOW, timeout=120)
+    out, found, tail = p.stdout.decode("utf-8", "replace").partition("@@ANIARGS@@")
     if not found:
-        msg = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", p.stdout + p.stderr)
+        msg = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", out + p.stderr.decode("utf-8", "replace"))
         raise RuntimeError(" | ".join([l.strip() for l in msg.splitlines() if l.strip()][-3:]) or "ani-cli found no stream")
-    return [l.rstrip("\r") for l in tail.splitlines() if l.strip()]
+    args = tail.split("\0")[:-1]  # split at NUL, not at line ends: a title from the site must never turn into an mpv option
+    if not all(web_link(a.removeprefix("--sub-file=")) for a in args if a == args[-1] or a.startswith("--sub-file=")):
+        raise RuntimeError("the site sent a broken link")
+    return args
 
 
-def latest_real_episode(title, dub):
-    """-> the real highest released episode number for an ongoing show, or None. ani-cli's own "-e -1" resolves to
-    the last entry of its real episode list, which it embeds in the player's --force-media-title mpv argument."""
-    for a in resolve(title, -1, dub):
-        found = re.search(r"--force-media-title=.*Episode (\d+)$", a)
-        if found:
-            return int(found.group(1))
-    return None
+def web_link(url):  # links come from the site: never let one point mpv or ffmpeg at a local or network-share file
+    return url.startswith(("https://", "http://"))
+
+
+SITE = "https://zokoanime.video"
+
+
+def fetch(url, ref=""):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": ref})
+    return urllib.request.urlopen(req, timeout=15).read()
+
+
+@lru_cache(None)
+def ask_mal_id(media_id):  # for shows saved by older versions, which didn't store it
+    body = json.dumps({"query": "query($id:Int){Media(id:$id){idMal}}", "variables": {"id": media_id}})
+    req = urllib.request.Request("https://graphql.anilist.co", body.encode(), {"Content-Type": "application/json", "User-Agent": UA})
+    return json.load(urllib.request.urlopen(req, timeout=15))["data"]["Media"]["idMal"]
+
+
+def mal_id(m):
+    mal = m["idMal"] if "idMal" in m else ask_mal_id(m["id"])
+    if not mal:
+        raise LookupError("no MyAnimeList id")
+    return mal
+
+
+def player_config(mal, ep, dub):
+    """-> the player settings of an episode (links, subtitles), or None if the site doesn't have it in that language."""
+    page = fetch(f"{SITE}/stream/mal/{mal}/{ep}/{'dub' if dub else 'sub'}", "https://hianime.at/").decode("utf-8", "replace")
+    blob = re.search(r'window\.__P="([^"]*)"', page)
+    if blob:
+        key = b"otaku-embed-v1"
+        return json.loads(bytes(c ^ key[i % len(key)] for i, c in enumerate(base64.b64decode(blob[1]))))
+    if ">404<" in page:
+        return None
+    raise ValueError("the player page has changed")
+
+
+def stream(m, ep, dub):
+    """-> the mpv arguments for an episode. Raises RuntimeError with a message for the user on failure."""
+    try:
+        cfg = player_config(mal_id(m), ep, dub)
+    except Exception:
+        return resolve(m["title"]["romaji"], ep, dub)
+    if not cfg:
+        if dub:
+            raise RuntimeError(f"there is no English dub of episode {ep} (yet)")
+        raise RuntimeError(f"episode {ep} is only available in English, switch to DUB" if player_config(mal_id(m), ep, True)
+                           else f"episode {ep} is not available (yet)")
+    path = urllib.parse.urlsplit(cfg["src"])
+    hosts = [f"{path.scheme}://{path.netloc}", *(h["base"] for h in (cfg.get("edges") or {}).get("hosts", []))]
+    for host in dict.fromkeys(hosts):  # the same files are on several servers: take the first one that answers
+        master = f"{host}{path.path}?{path.query}"
+        try:
+            body = fetch(master, SITE + "/").decode("utf-8", "replace")
+            break
+        except (OSError, ValueError) as e:
+            error = e
+    else:
+        raise RuntimeError(f"the video server is not answering ({error}), try again in a moment")
+
+    sizes = re.findall(r"#EXT-X-STREAM-INF:.*?RESOLUTION=\d+x(\d+).*\n\s*(\S+)", body)
+    video = max(sizes, key=lambda v: int(v[0]))[1] if sizes else master
+    # Newer shows keep the sound of each language in a separate playlist; in older ones it is inside the video.
+    tracks = dict(re.findall(r'#EXT-X-MEDIA:TYPE=AUDIO.*?LANGUAGE="(\w\w).*?URI="([^"]+)"', body))
+    if dub and tracks and "en" not in tracks:
+        raise RuntimeError(f"there is no English dub of episode {ep} (yet)")
+    audio = tracks.get("en") if dub else tracks.get("ja") or next(iter(tracks.values()), None)  # may be Chinese or Korean
+    subs = next((t["src"] for t in cfg.get("subtitles") or [] if t.get("default")), None)
+    links = [("sub-file", subs), ("audio-file", audio), ("", video)]
+    links = [(opt, urllib.parse.urljoin(master, url)) for opt, url in links if url]
+    if not all(web_link(url) for _, url in links):
+        raise RuntimeError("the site sent a broken link")
+    return [f"--referrer={SITE}/", f"--force-media-title={m['title']['english'] or m['title']['romaji']} Episode {ep}",
+            *(f"--{opt}={url}" if opt else url for opt, url in links)]
+
+
+def latest_real_episode(m):
+    """-> the highest episode number that is really out for an ongoing show, 0 if none is."""
+    try:
+        mal = mal_id(m)
+        lo, hi = 0, 1
+        while player_config(mal, hi, False):
+            lo, hi = hi, hi * 2
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            lo, hi = (mid, hi) if player_config(mal, mid, False) else (lo, mid)
+        return lo
+    except Exception:  # ani-cli's "-e -1" is the last entry of its episode list, which it puts into the player's title
+        found = re.search(r"--force-media-title=.*Episode (\d+)$", "\n".join(resolve(m["title"]["romaji"], -1, False)), re.M)
+        return int(found[1]) if found else None
 
 
 # --- drawing helpers (everything is rendered with Pillow at 3x and scaled down, so edges are smooth) ---
@@ -298,17 +403,18 @@ class SearchBar(tk.Frame):
 
 class SubDub(tk.Label):
     """Segmented SUB | DUB switch."""
-    def __init__(self, parent, on_change=lambda: None):
-        self.dub, self.on_change = False, on_change
+    def __init__(self, parent, dub, on_change):
+        self.dub, self.on_change = dub, on_change
         self.imgs = [ImageTk.PhotoImage(self._img(d)) for d in (False, True)]
-        super().__init__(parent, image=self.imgs[0], bg=BG, bd=0, cursor="hand2")
+        super().__init__(parent, image=self.imgs[self.dub], bg=BG, bd=0, cursor="hand2")
         self.bind("<Button-1>", self.flip)
 
     @staticmethod
     def _img(dub):
-        w, h = 130, 40
+        w, h = 130, 48  # as tall as the buttons next to it
         img = blob(w, h, h // 2, fill=SURF, outline=LINE)
-        img.paste(blob(61, h - 6, (h - 6) // 2, grad=(ACC, ACC2), bg=SURF), (66 if dub else 3, 3))
+        knob = (61, h - 6, (h - 6) // 2)
+        img.paste(blob(*knob, grad=(ACC, ACC2)), (66 if dub else 3, 3), blob(*knob, fill="#fff", bg="#000").convert("L"))
         f = font(14, True)
         text_on(img, (33, h // 2 - 1), "SUB", f, DIM if dub else FG, "mm")
         text_on(img, (97, h // 2 - 1), "DUB", f, FG if dub else DIM, "mm")
@@ -317,7 +423,7 @@ class SubDub(tk.Label):
     def flip(self, _e=None):
         self.dub = not self.dub
         self.configure(image=self.imgs[self.dub])
-        self.on_change()
+        self.on_change(self.dub)
 
 
 def logo_image(size):
@@ -339,7 +445,7 @@ def continue_card_image(poster, title, ep, hover):
     img.paste(poster.resize((pw, ph), Image.LANCZOS), (8, (h - ph) // 2), pm.resize((pw, ph), Image.LANCZOS))
     tx = 8 + pw + 12
     text_on(img, (tx, 17), "CONTINUE WATCHING", font(9, True), ACC2, "lm")
-    text_on(img, (tx, 36), textwrap.shorten(title, 20, placeholder="…") + f" · Ep {ep}", font(12, True), FG, "lm")
+    text_on(img, (tx, 36), (title if len(title) <= 20 else title[:19].rstrip() + "…") + f" · Ep {ep}", font(12, True), FG, "lm")
     return img
 
 
@@ -379,7 +485,7 @@ def poster_image(img, m, h, hover, marked=False):
         d = ImageDraw.Draw(base)
         frac = min(1.0, len(h["watched"]) / m["episodes"])
         x1, x2, y = 12 * s, (w_ - 12) * s, (h_ - 12) * s
-        d.rounded_rectangle((x1, y, x2, y + 5 * s), 3 * s, fill=(255, 255, 255, 70))
+        d.rounded_rectangle((x1, y, x2, y + 5 * s), 3 * s, fill=LINE)
         if frac > 0:
             d.rounded_rectangle((x1, y, x1 + (x2 - x1) * frac, y + 5 * s), 3 * s, fill=ACC2)
     mask = Image.new("L", base.size, 0)
@@ -431,7 +537,7 @@ def hero_image(img, m, title, w):
     cx, cy, cf, sf = tx, ty + 8, font(14, True), symbol(14)
     for star, label in chips:
         cw = int(cf.getlength(label)) + (40 if star else 26)
-        bg.paste(blob(cw, 30, 15, fill=SURF2, bg=SURF), (cx, cy))
+        bg.paste(blob(cw, 30, 15, fill=SURF2), (cx, cy), blob(cw, 30, 15, fill="#fff", bg="#000").convert("L"))
         if star:
             text_on(bg, (cx + 14, cy + 15), star, sf, "#fbbf24", "lm")
         text_on(bg, (cx + (28 if star else 14), cy + 15), label, cf, FG, "lm")
@@ -446,22 +552,30 @@ def progress_image(w, h, frac):
     return img
 
 
+EP_PAGE = 100  # episodes per block: Windows can't show a list taller than 32767 px, and drawing 1000 rows takes ages
 ROWH = 96  # episode row height (tall enough to hold the bigger thumbnail)
+
+
+@lru_cache(32)
+def row_base(w, kind, hover):  # the slow part of a row, the same for every episode of that kind
+    if kind == "watched":
+        return blob(w, ROWH, 20, grad=("#a07bff", "#f472b6") if hover else (ACC, ACC2))
+    return blob(w, ROWH, 20, fill=LINE if hover else SURF2, outline=ACC if kind == "next" else None)
+
+
+@lru_cache(1)
+def thumb_mask():
+    mask = Image.new("L", (THUMB_W * 3, THUMB_H * 3), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, THUMB_W * 3 - 1, THUMB_H * 3 - 1), 12 * 3, fill=255)
+    return mask.resize((THUMB_W, THUMB_H), Image.LANCZOS)
 
 
 def episode_row_image(w, n, kind, hover, thumb=None):
     """A full-width episode row: 'watched' (gradient fill + check), 'next' (accent ring, up next), 'plain'.
     thumb, if given, is a PIL image (real episode art or a fallback poster crop), shown with a play/check
     badge baked into it so it reads as a clickable preview rather than a flat icon."""
-    if kind == "watched":
-        img = blob(w, ROWH, 20, grad=("#a07bff", "#f472b6") if hover else (ACC, ACC2))
-        fg = FG
-    elif kind == "next":
-        img = blob(w, ROWH, 20, fill=LINE if hover else SURF2, outline=ACC, ow=2)
-        fg = FG
-    else:
-        img = blob(w, ROWH, 20, fill=LINE if hover else SURF2)
-        fg = DIM
+    img = row_base(w, kind, hover).copy()
+    fg = DIM if kind == "plain" else FG
 
     tx = 28
     if thumb is not None:
@@ -480,9 +594,7 @@ def episode_row_image(w, n, kind, hover, thumb=None):
             tr = r * 0.48
             d.polygon([(cx - tr * 0.6, cy - tr), (cx - tr * 0.6, cy + tr), (cx + tr * 1.15, cy)], fill=(255, 255, 255, 235))
         t = Image.alpha_composite(t.convert("RGBA"), ov).convert("RGB")
-        tmask = Image.new("L", (tw * 3, th * 3), 0)
-        ImageDraw.Draw(tmask).rounded_rectangle((0, 0, tw * 3 - 1, th * 3 - 1), 12 * 3, fill=255)
-        img.paste(t, (tx0, ty), tmask.resize((tw, th), Image.LANCZOS))
+        img.paste(t, (tx0, ty), thumb_mask())
         tx = tx0 + tw + 20
 
     text_on(img, (tx, ROWH // 2 - 1), f"Episode {n}", font(15, True), fg, "lm")
@@ -516,13 +628,13 @@ class FlowCanvas(tk.Frame):
         self.canvas.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
 
     def _wheel(self, e):
-        self.canvas.yview_scroll(-e.delta // 120 * 2, "units")
+        if self.canvas.yview() != (0.0, 1.0):  # everything fits: tk would push it around
+            self.canvas.yview_scroll(-e.delta // 120 * 2, "units")
 
     def _resized(self, e):
         self.canvas.itemconfigure(self.win, width=e.width)
         if self.vertical:
-            # rows are baked to a fixed-width image at build time; shortcut: not re-wrapped on later resize.
-            return
+            return  # rows are images of one fixed width: App rebuilds the page for a new one
         cols = max(1, e.width // (self.tile_w + self.gap))
         if cols != self.cols:
             self.cols = cols
@@ -573,6 +685,10 @@ class App(tk.Tk):
         self._cc_posters = {}  # id -> PIL poster, so the continue card doesn't refetch on every history update
         self.dgen, self.ep_rows = 0, {}  # detail-page generation counter + its episode-row widgets, for thumbnails
         self._thumbs_cache = {}  # id -> {episode: thumbnail url}, fetched from AniList once per show per session
+        self.starting = None  # (show id, episode, dub) from the click until that player is closed
+        self.playing, self.closing = 0, False
+        self.ep_page, self.ep_imgs, self._rl = None, {}, None  # open show: chosen block of episodes, its thumbnails, resize timer
+        self.dub = False  # kept here because the switch is rebuilt with every show page
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._style()
         self._top()
@@ -586,6 +702,10 @@ class App(tk.Tk):
         self.search()
 
     def _close(self):
+        if self.playing and not self.closing:  # stay in the background until the player closes, to still note the episode as watched
+            self.closing = True
+            self.withdraw()
+            return
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.rpool.shutdown(wait=False, cancel_futures=True)
         self.destroy()
@@ -611,11 +731,13 @@ class App(tk.Tk):
         bar = tk.Frame(self, bg=BG)
         bar.pack(fill="x", padx=24, pady=(18, 6))
         self.logo = ImageTk.PhotoImage(logo_image(44))
-        tk.Label(bar, image=self.logo, bg=BG, bd=0).pack(side="left")
-        tk.Label(bar, text="CessAnime", bg=BG, fg=FG, font=("Segoe UI Semibold", 20)).pack(side="left", padx=(10, 24))
+        logo = tk.Label(bar, image=self.logo, bg=BG, bd=0, cursor="hand2")
+        logo.pack(side="left")
+        name = tk.Label(bar, text="CessAnime", bg=BG, fg=FG, font=("Segoe UI Semibold", 20), cursor="hand2")
+        name.pack(side="left", padx=(10, 24))
+        for w in (logo, name):
+            w.bind("<Button-1>", lambda e: self.go_home())
         Pill(bar, "Bookmarks", self.show_bookmarks).pack(side="right")
-        self.sd = SubDub(bar, self._schedule_prefetch)
-        self.sd.pack(side="right", padx=(0, 10))
         self.continue_card = ContinueCard(bar, self.continue_watching)
         self.search_bar = SearchBar(bar, self.search)
         self.search_bar.pack(side="left", fill="x", expand=True, padx=(0, 16))
@@ -634,6 +756,10 @@ class App(tk.Tk):
         self.detail_host = tk.Frame(main, bg=BG)  # the show page is rebuilt fresh into here each time
 
     # --- browse grid ---
+    def go_home(self):
+        self.search_bar.entry.delete(0, "end")
+        self.search()  # empty search = trending
+
     def search(self):
         q = self.search_bar.get()
         self.load(lambda: anilist(q), f"Results for “{q}”" if q else "Trending now", None if q else trending_cache())
@@ -679,50 +805,59 @@ class App(tk.Tk):
                 return
             if cache:
                 cache[1](items)
-            if [m["id"] for m in items] != [m["id"] for m in shown or []]:
+            if shown is None or [m["id"] for m in items] != [m["id"] for m in shown]:
                 show(items)  # fresh list differs from the cached one
         self.pool.submit(work)
 
     def _pump(self):
+        end = time.time() + 0.03  # then let the window react: a list full of thumbnails arrives in one burst
         try:
-            while True:
+            while time.time() < end:
                 kind, gen, data = Q.get_nowait()
                 if gen is not None and gen != self.gen:
                     continue  # stale result from an older search
                 getattr(self, "_on_" + kind)(data)
         except queue.Empty:
             pass
-        self.after(60, self._pump)
+        finally:
+            self.after(60, self._pump)  # also after an error: one bad message must not stop all later updates
 
     def _on_prefetch(self, data):
         m, ep = data
         if not m["episodes"] or ep <= m["episodes"]:
             self._prefetch(m, ep)
 
-    def _schedule_prefetch(self):  # debounce: only look up once the user stops hovering around
+    def _set_dub(self, dub):
+        self.dub = dub
+        self._schedule_prefetch()
+
+    def _schedule_prefetch(self, ep=None):  # debounce: only look up once the user stops hovering around
+        self._pf_ep = ep or self.cur
         if self._pf:
             self.after_cancel(self._pf)
         self._pf = self.after(400, self._do_prefetch)
 
     def _do_prefetch(self):
-        if self.cur:
-            self._prefetch(*self.cur)
+        if self._pf_ep:
+            self._prefetch(*self._pf_ep)
 
     def _prefetch(self, m, ep):
-        key = (m["id"], ep, self.sd.dub)
+        key = (m["id"], ep, self.dub)
         hit, fut = self.ready.get(key), self.pending.get(key)
         if (hit and time.time() - hit[0] < READY_TTL) or (fut and not fut.done()):
             return
 
         def job():
             try:
-                self.ready[key] = (time.time(), resolve(m["title"]["romaji"], ep, key[2]))
+                self.ready[key] = (time.time(), stream(m, ep, key[2]))
             except Exception:
                 pass  # Play will look it up again and show the error then
+        for old in list(self.pending.values()):
+            old.cancel()  # still waiting in line, and the user has moved on
         self.pending[key] = self.rpool.submit(job)
 
     def play_ep(self, m, n):
-        key = (m["id"], n, self.sd.dub)
+        key = (m["id"], n, self.dub)
 
         def get_args(fresh):
             if not fresh:
@@ -730,62 +865,82 @@ class App(tk.Tk):
                 if hit and time.time() - hit[0] < READY_TTL:
                     return hit[1]  # looked up ahead of time: instant
                 fut = self.pending.get(key)
-                if fut and not fut.done():
-                    Q.put(("status", None, "Finding the stream…"))
+                if fut and not fut.cancel() and not fut.done():  # cancelled = it was only waiting in line: faster to do it here
+                    Q.put(("status", None, (m["id"], "Finding the stream…")))
                     fut.result()  # a lookup is already running, wait for it instead of starting a second one
                     hit = self.ready.get(key)
                     if hit:
                         return hit[1]
-            Q.put(("status", None, "Finding the stream…"))
-            args = resolve(m["title"]["romaji"], n, key[2])
+            Q.put(("status", None, (m["id"], "Finding the stream…")))
+            args = stream(m, n, key[2])
             self.ready[key] = (time.time(), args)
             return args
 
-        def work():
+        def play():
             for fresh in (False, True):  # second round: the saved link had gone stale, look it up again
-                try:
-                    args = get_args(fresh)
-                except Exception as e:
-                    Q.put(("status", None, "Failed: " + str(e)))
-                    return
-                Q.put(("status", None, "Playing…"))
+                args = get_args(fresh)
+                if self.starting != key:
+                    return  # another episode was picked meanwhile
                 p = subprocess.Popen([MPV, "--force-window=immediate", "--fullscreen", "--ytdl=no", *args], stdin=subprocess.DEVNULL,
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                                      errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
+                Q.put(("status", None, (m["id"], "Playing…")))
                 nxt = threading.Timer(45, lambda: Q.put(("prefetch", None, (m, n + 1))))  # next episode looks itself up meanwhile
                 nxt.daemon = True  # must not keep Python alive after the window is closed
                 nxt.start()
                 out = p.communicate()[0]
+                nxt.cancel()
                 pct = [int(x) for x in re.findall(r"\((\d+)%\)", out)]
                 if pct or p.returncode == 0:
                     break
                 self.ready.pop(key, None)
             else:
                 lines = [l.strip() for l in out.replace("\r", "\n").split("\n") if l.strip() and not l.startswith("AV:")]
-                Q.put(("status", None, "Failed: " + (" | ".join(lines[-3:]) or "mpv stopped before playing")))
-                return
+                raise RuntimeError(" | ".join(lines[-3:]) or "mpv stopped before playing")
             if p.returncode == 0 and pct and pct[-1] >= WATCHED_PCT:
                 Q.put(("watched", None, (m, n)))
-            Q.put(("status", None, "Finished"))
+            Q.put(("status", None, (m["id"], "Finished")))
+
+        def work():
+            try:
+                play()
+            except Exception as e:
+                Q.put(("status", None, (m["id"], "Failed: " + str(e))))
+            finally:
+                Q.put(("played", None, key))
+        self.playing += 1
         threading.Thread(target=work, daemon=True).start()
 
+    def _on_played(self, key):
+        self.playing -= 1
+        if self.starting == key:
+            self.starting = None
+        if self.closing and not self.playing:
+            self._close()
+
     def _start_play(self, m, n):
+        if self.starting == (m["id"], n, self.dub):
+            return  # double click, or it is already on its way
+        self.starting = (m["id"], n, self.dub)
         self.cur = (m, n)
         if self.status:
             self.status.configure(text="Starting…", fg=DIM)
         hh = self.hist.setdefault(str(m["id"]), {"media": m, "watched": [], "last": n, "ts": 0})
         hh["last"], hh["ts"] = n, time.time()  # remember where you are even if you stop early
         save_json(HIST_FILE, self.hist)
+        self._redraw_card(m)
         self.play_ep(m, n)
         if self.open_show and self.open_show["id"] == m["id"]:
             self._refresh_tiles()
         self._refresh_continue_card()
 
+    def _resume_ep(self, m, h):
+        return resume_ep(m, h, self.real_eps.get(m["id"], (0, None))[1])
+
     def continue_watching(self):
-        h = max(self.hist.values(), key=lambda h: h["ts"])
-        m = h["media"]
+        m = max(self.hist.values(), key=lambda h: h["ts"])["media"]
         self.open_detail(m)
-        self._start_play(m, resume_ep(m, h))
+        self._start_play(*self.cur)
 
     def _refresh_continue_card(self):
         if not self.hist:
@@ -804,19 +959,20 @@ class App(tk.Tk):
             except Exception:
                 poster = Image.new("RGB", (W, H), SURF2)
             self._cc_posters[m["id"]] = poster
-            Q.put(("cccover", None, (m, h, poster)))
+            Q.put(("cccover", None, None))
         self.pool.submit(job)
 
-    def _on_cccover(self, data):
-        self._show_continue_card(*data)
+    def _on_cccover(self, _):
+        self._refresh_continue_card()  # not simply this show: a newer one may have been started meanwhile
 
     def _show_continue_card(self, m, h, poster):
         title = m["title"]["english"] or m["title"]["romaji"]
-        self.continue_card.update_card(poster, title, resume_ep(m, h))
+        self.continue_card.update_card(poster, title, self._resume_ep(m, h))
         self.continue_card.pack(side="right", padx=(0, 10))
 
-    def _on_status(self, msg):
-        if self.status:
+    def _on_status(self, data):
+        show, msg = data
+        if self.status and self.open_show["id"] == show:
             self.status.configure(text=msg[:300], fg=BAD if msg.startswith("Failed") else DIM)
 
     def _on_watched(self, data):
@@ -825,9 +981,7 @@ class App(tk.Tk):
         h["watched"] = sorted(set(h["watched"]) | {ep})
         h["ts"] = time.time()
         save_json(HIST_FILE, self.hist)
-        for i, it in enumerate(self.items):  # redraw that poster's progress bar
-            if it["id"] == m["id"] and i < len(self.pils) and self.pils[i]:
-                self._set_poster(i)
+        self._redraw_card(m)
         if self.open_show and self.open_show["id"] == m["id"]:
             self._refresh_tiles()
         self._refresh_continue_card()
@@ -848,12 +1002,11 @@ class App(tk.Tk):
             f = tk.Frame(self.grid_fc.tiles, bg=BG, cursor="hand2")
             pic = tk.Label(f, bg=BG, bd=0, width=W // 7, height=H // 15)
             pic.pack()
-            h = self.hist.get(str(m["id"]))
             title = m["title"]["english"] or m["title"]["romaji"]
             tk.Label(f, text=title, bg=BG, fg=FG, wraplength=W, justify="left", anchor="nw", height=2,
                      font=("Segoe UI Semibold", 10)).pack(fill="x", pady=(8, 0))
-            sub = f"Ep {h['last']}  ·  {len(h['watched'])} watched" if h else (f"{m['episodes']} episodes" if m["episodes"] else "Ongoing")
-            tk.Label(f, text=sub, bg=BG, fg=ACC2 if h else DIM, anchor="w", font=("Segoe UI", 9)).pack(fill="x")
+            f.sub = tk.Label(f, bg=BG, anchor="w", font=("Segoe UI", 9), **self._card_text(m))
+            f.sub.pack(fill="x")
             f.pic = pic
             frames.append(f)
             self.cards.append(f)
@@ -872,8 +1025,18 @@ class App(tk.Tk):
         self.imgs[i] = [n, None]  # keep references or tk drops the images; hover variant is built on first hover
         self.cards[i].pic.configure(image=n, width=W, height=H)
 
-    def _set_poster(self, i):  # redraw after history/bookmark changes
-        self._show_poster(i, self._poster(i, False))
+    def _redraw_card(self, m):  # its progress, star and text, after history/bookmark changes
+        for i, it in enumerate(self.items):
+            if it["id"] == m["id"]:
+                self.cards[i].sub.configure(**self._card_text(m))
+                if self.pils[i]:
+                    self._show_poster(i, self._poster(i, False))
+
+    def _card_text(self, m):
+        h = self.hist.get(str(m["id"]))
+        if h:
+            return {"text": f"Ep {h['last']}  ·  {len(h['watched'])} watched", "fg": ACC2}
+        return {"text": f"{m['episodes']} episodes" if m["episodes"] else "Ongoing", "fg": DIM}
 
     def _hover(self, i, on):
         if i >= len(self.imgs) or not self.imgs[i]:
@@ -898,17 +1061,17 @@ class App(tk.Tk):
         else:
             self.marks[k] = {"media": m, "ts": time.time()}
         save_json(MARK_FILE, self.marks)
-        for i, it in enumerate(self.items):  # update the star on that poster if it's visible
-            if it["id"] == m["id"] and i < len(self.pils) and self.pils[i]:
-                self._set_poster(i)
-        self.open_detail(m)  # refresh the star on the show page itself
+        self._redraw_card(m)
+        self._refresh_tiles()  # refresh the star on the show page itself
 
     def open_detail(self, m):
         self.dgen += 1  # invalidates any in-flight hero/thumbnail fetch from the page being replaced
         dgen = self.dgen
+        if not self.open_show or self.open_show["id"] != m["id"]:
+            self.ep_page, self.ep_imgs = None, {}
         self.open_show = m
         h = self.hist.get(str(m["id"]))
-        self.cur = (m, resume_ep(m, h))
+        self.cur = (m, self._resume_ep(m, h))
         self._schedule_prefetch()  # start looking the resume episode up while the page renders
 
         self.browse.pack_forget()
@@ -917,14 +1080,24 @@ class App(tk.Tk):
         fc = FlowCanvas(self.detail_host, tile_w=0, gap=14, vertical=True)
         fc.pack(fill="both", expand=True)
         self.detail_host.pack(fill="both", expand=True)
-        self._build_header(fc.header, m, h, dgen)
         self.update_idletasks()
-        self._build_tiles(fc, m, h, self._real_count(m), dgen)
+        self.fc, self.page_w = fc, fc.canvas.winfo_width()
+        fc.canvas.itemconfigure(fc.win, width=self.page_w)
+        fc.canvas.bind("<Configure>", self._page_resized, add="+")
+        self._build_header(fc.header, m, h, dgen, self.page_w)
+        self._build_tiles(fc, m, h, self._real_count(m), dgen, self.page_w)
+
+    def _page_resized(self, e):
+        if self._rl:
+            self.after_cancel(self._rl)
+            self._rl = None
+        if e.width != self.page_w:
+            self._rl = self.after(200, self._refresh_tiles)  # once the user stops dragging
 
     def _real_count(self, m):
         """Cached real released-episode count for an airing show (None if AniList already gave a firm total, or we
         haven't asked ani-cli yet / the answer is stale) — kicks off a background refresh when it's missing."""
-        if m["episodes"]:
+        if m["episodes"] and m.get("status") == "FINISHED":
             return None
         cached = self.real_eps.get(m["id"])
         if cached and time.time() - cached[0] < READY_TTL:
@@ -934,10 +1107,10 @@ class App(tk.Tk):
 
     def _fetch_real_count(self, m):
         try:
-            n = latest_real_episode(m["title"]["romaji"], self.sd.dub)
+            n = latest_real_episode(m)
         except Exception:
             n = None
-        if n:
+        if n is not None:
             self.real_eps[m["id"]] = (time.time(), n)
             Q.put(("realcount", None, m))
 
@@ -952,12 +1125,10 @@ class App(tk.Tk):
         self.hero = ImageTk.PhotoImage(hero_image(pil, m, title, w))
         self.hero_label.configure(image=self.hero)
 
-    def _build_header(self, parent, m, h, dgen):
+    def _build_header(self, parent, m, h, dgen, w):
         title = m["title"]["english"] or m["title"]["romaji"]
-        Pill(parent, "←  Back", self._show_browse, style="ghost").pack(anchor="w", pady=(0, 14))
+        Pill(parent, "←  Back", self._back, style="ghost").pack(anchor="w", pady=(0, 14))
 
-        self.update_idletasks()
-        w = max(760, parent.winfo_width() or self.winfo_width() - 48)
         idx = next((i for i, it in enumerate(self.items) if it["id"] == m["id"]), None)
         pil = self.pils[idx] if idx is not None and idx < len(self.pils) and self.pils[idx] else None
         if pil is None:
@@ -979,8 +1150,9 @@ class App(tk.Tk):
         row = tk.Frame(parent, bg=BG)
         row.pack(fill="x", pady=(16, 4))
         Pill(row, f"▶  Play episode {self.cur[1]}", lambda: self._start_play(m, self.cur[1]), h=48, style="accent").pack(side="left")
+        SubDub(row, self.dub, self._set_dub).pack(side="left", padx=(10, 0))
         Pill(row, "★" if str(m["id"]) in self.marks else "☆", lambda: self.toggle_mark(m), w=48, h=48, style="solid").pack(side="left", padx=10)
-        Pill(row, "Download", lambda: run_ani_download(self, m), h=48, style="ghost").pack(side="left")
+        Pill(row, "Download", lambda: download(self, m, self.cur[1]), h=48, style="ghost").pack(side="left")
 
         if h and h["watched"]:
             frac = min(1.0, len(h["watched"]) / m["episodes"]) if m["episodes"] else 0
@@ -996,29 +1168,45 @@ class App(tk.Tk):
         self.status.pack(anchor="w", pady=(0, 10))
         tk.Label(parent, text="EPISODES", bg=BG, fg=DIM, font=("Segoe UI Semibold", 10)).pack(anchor="w", pady=(4, 10))
 
-    def _build_tiles(self, fc, m, h, real, dgen):
+    def _build_tiles(self, fc, m, h, real, dgen, w):
         watched = set(h["watched"]) if h else set()
         next_ep = self.cur[1]
-        self.update_idletasks()
-        w = max(420, fc.winfo_width() or self.winfo_width() - 48)
         count = episode_count(m, h, real)
+        if not count:
+            fc.set_tiles([tk.Label(fc.tiles, text="No episode is out yet", bg=BG, fg=DIM, font=("Segoe UI", 12), anchor="w")])
+            self.ep_rows = {}
+            return
+        pages = (count - 1) // EP_PAGE + 1
+        page = min((next_ep - 1) // EP_PAGE if self.ep_page is None else self.ep_page, pages - 1)
+        if pages > 1:
+            bar = tk.Frame(fc.header, bg=BG)
+            bar.pack(anchor="w", pady=(0, 8))
+            for i in range(pages):
+                Pill(bar, f"{i * EP_PAGE + 1}-{min(count, (i + 1) * EP_PAGE)}", lambda i=i: self._pick_page(i), w=110, h=34,
+                     style="accent" if i == page else "ghost").grid(row=i // (w // 118), column=i % (w // 118), padx=(0, 8), pady=4)
 
         self.ep_rows = {}
         frames = []
-        for n in range(1, count + 1):
+        for n in range(page * EP_PAGE + 1, min(count, (page + 1) * EP_PAGE) + 1):
             kind = "watched" if n in watched else ("next" if n == next_ep else "plain")
-            img = ImageTk.PhotoImage(episode_row_image(w, n, kind, False))
+            thumb = self.ep_imgs.get(n)
+            img = ImageTk.PhotoImage(episode_row_image(w, n, kind, False, thumb))
             lbl = tk.Label(fc.tiles, image=img, bg=BG, bd=0, cursor="hand2")
-            lbl.img, lbl.hover_img, lbl.kind, lbl.w, lbl.n, lbl.thumb = img, None, kind, w, n, None
+            lbl.img, lbl.hover_img, lbl.kind, lbl.w, lbl.n, lbl.thumb = img, None, kind, w, n, thumb
             lbl.bind("<Button-1>", lambda e, n=n: self._start_play(m, n))
+            lbl.bind("<Button-3>", lambda e, n=n: download(self, m, n))
             lbl.bind("<Enter>", lambda e, lbl=lbl: self._row_hover(lbl, m, True))
             lbl.bind("<Leave>", lambda e, lbl=lbl: self._row_hover(lbl, m, False))
             frames.append(lbl)
             self.ep_rows[n] = lbl
         fc.set_tiles(frames)
-        self.pool.submit(self._load_ep_thumbs, m, count, dgen)
+        self.pool.submit(self._load_ep_thumbs, m, [n for n in self.ep_rows if n not in self.ep_imgs], dgen)
 
-    def _load_ep_thumbs(self, m, count, dgen):
+    def _pick_page(self, i):
+        self.ep_page = i
+        self._refresh_tiles()
+
+    def _load_ep_thumbs(self, m, eps, dgen):
         thumbs = self._thumbs_cache.get(m["id"])
         if thumbs is None:
             try:
@@ -1027,7 +1215,9 @@ class App(tk.Tk):
                 thumbs = {}
             self._thumbs_cache[m["id"]] = thumbs
         poster = None
-        for n in range(1, count + 1):
+        for n in eps:
+            if dgen != self.dgen:
+                return  # that page is gone
             url = thumbs.get(n)
             try:
                 if url:
@@ -1046,7 +1236,7 @@ class App(tk.Tk):
         lbl = self.ep_rows.get(n)
         if not lbl:
             return
-        lbl.thumb = img
+        lbl.thumb = self.ep_imgs[n] = img
         lbl.img = ImageTk.PhotoImage(episode_row_image(lbl.w, lbl.n, lbl.kind, False, img))
         lbl.hover_img = None  # rebuilt lazily next hover, now with the thumbnail
         lbl.configure(image=lbl.img)
@@ -1056,36 +1246,98 @@ class App(tk.Tk):
             if lbl.hover_img is None:
                 lbl.hover_img = ImageTk.PhotoImage(episode_row_image(lbl.w, lbl.n, lbl.kind, True, lbl.thumb))
             lbl.configure(image=lbl.hover_img)
-            self._hover_ep(m, lbl.n)
+            self._schedule_prefetch((m, lbl.n))
         else:
             lbl.configure(image=lbl.img)
 
-    def _hover_ep(self, m, n):
-        self.cur = (m, n)
-        self._schedule_prefetch()
+    def _refresh_tiles(self):  # something on the open show page changed: rebuild it, at the same scroll position
+        if not self.open_show:
+            return
+        y, status = self.fc.canvas.canvasy(0), (self.status["text"], self.status["fg"])
+        self.open_detail(self.open_show)
+        self.status.configure(text=status[0], fg=status[1])
+        c = self.fc.canvas
+        c.update_idletasks()
+        box = c.bbox("all")
+        c.configure(scrollregion=box)
+        c.yview_moveto(y / box[3])
 
-    def _refresh_tiles(self):  # history changed while the show page is open: just reopen it
-        if self.open_show:
-            self.open_detail(self.open_show)
+    def _back(self):
+        if self.heading["text"] == "Your bookmarks" and {str(m["id"]) for m in self.items} != set(self.marks):
+            self.show_bookmarks()  # this show's star was changed
+        else:
+            self._show_browse()
 
     def _show_browse(self):
-        self.open_show = None
+        self.open_show = self.status = None
+        self.dgen += 1  # images still loading for the closed page have no widget to go to
         for w in self.detail_host.winfo_children():
             w.destroy()
         self.detail_host.pack_forget()
         self.browse.pack(fill="both", expand=True)
 
 
-def run_ani_download(app, m):
-    run_ani(["-d", "-S", "1", "-e", str(app.cur[1]), *(["--dub"] if app.sd.dub else []), m["title"]["romaji"]])
+def download_args(args):
+    """mpv arguments from resolve() -> (ffmpeg command, subtitle link or None, referrer, file name without extension)."""
+    opt = dict(a[2:].split("=", 1) for a in args[:-1] if "=" in a)
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", opt["force-media-title"])
+    inputs = [args[-1], *([opt["audio-file"]] if "audio-file" in opt else [])]
+    cmd = ["ffmpeg", "-y", "-v", "error", "-stats"]
+    for url in inputs:
+        cmd += [*(["-extension_picky", "0"] if ".m3u8" in url else []), "-referer", opt["referrer"],
+                *(["-headers", opt["http-header-fields"] + "\r\n"] if "http-header-fields" in opt else []), "-i", url]
+    return ([*cmd, "-map", "0:v:0", "-map", f"{len(inputs) - 1}:a:0", "-c", "copy", str(DOWNLOADS / (name + ".mp4"))], opt.get("sub-file"), opt["referrer"], name)
+
+
+def download(app, m, ep):
+    """Saves in a visible console for the progress. Not ani-cli -d: that saves newer shows without sound."""
+    dub = app.dub
+
+    def work():
+        Q.put(("status", None, (m["id"], "Finding the stream…")))
+        try:
+            cmd, subs, ref, name = download_args(stream(m, ep, dub))
+            DOWNLOADS.mkdir(parents=True, exist_ok=True)
+            if subs:
+                (DOWNLOADS / (name + ".vtt")).write_bytes(fetch(subs, ref))
+            p = subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE, env=ENV)
+            Q.put(("status", None, (m["id"], f"Downloading episode {ep}…")))
+            if p.wait():
+                Path(cmd[-1]).unlink(missing_ok=True)  # half a video is of no use
+                raise RuntimeError(f"the download of episode {ep} stopped early")
+            Q.put(("status", None, (m["id"], f"Episode {ep} saved in {DOWNLOADS}")))
+        except Exception as e:
+            Q.put(("status", None, (m["id"], "Failed: " + str(e))))
+    threading.Thread(target=work, daemon=True).start()
+
+
+def fail(msg):  # started by the shortcut there is no console to print to
+    ctypes.windll.user32.MessageBoxW(0, msg, "CessAnime", 0x10)
+    raise SystemExit(1)
+
+
+def close_running():
+    """A new start replaces a window that is still open: two at once would overwrite each other's watch history."""
+    user32 = ctypes.windll.user32
+    for _ in range(50):
+        hwnd = user32.FindWindowW("TkTopLevel", "CessAnime")
+        if not hwnd:
+            return
+        user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+        time.sleep(0.1)
 
 
 if __name__ == "__main__":
     if not ANI:
-        raise SystemExit("ani-cli not found on PATH")
+        fail("ani-cli is missing. Please run the install command again.")
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)  # crisp text on high-DPI screens
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("JanGHub.CessAnime")  # own taskbar icon, not python's
     except Exception:
         pass
-    App().mainloop()
+    close_running()
+    try:
+        App().mainloop()
+        os._exit(0)  # everything is saved; don't wait for lookups that are still running
+    except RuntimeError as e:  # history file locked
+        fail(str(e))
