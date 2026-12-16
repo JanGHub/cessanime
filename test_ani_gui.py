@@ -79,6 +79,32 @@ assert (1, 3) not in app.dubs  # asked again next time
 app.dub = False
 assert not g.App._no_dub(app, SHOW, 2)
 
+def show(i, genres, recs, related=()):
+    return {"id": i, "title": {"english": f"S{i}", "romaji": ""}, "genres": genres, "relations": {"nodes": [{"id": r, "relations": {"nodes": [{"id": r + 1}]}} for r in related]},
+            "recommendations": {"nodes": [{"rating": r, "mediaRecommendation": m} for r, m in recs]}}
+
+
+def rec(i, genre="Drama", **k):
+    return {"id": i, "genres": [genre], "isAdult": False, "status": "FINISHED", "averageScore": 70, "relations": {"edges": []}, **k}
+
+
+def seen(n, **k):
+    return {"watched": list(range(n)), "media": {"episodes": 1000}, **k}
+
+
+w = g.taste({"1": seen(0), "2": seen(0, hidden=True), "3": seen(12), "4": seen(5), "5": seen(12)}, {"4": True, "5": False})
+assert w == {1: 0.3, 3: 1, 4: 2, 5: -1}
+shows = [show(3, ["Drama"], [(9, rec(10)), (9, rec(11)), (0, rec(17)), (5, None)]),
+         show(4, ["Action"], [(50, rec(12, "Action")), (50, rec(13, isAdult=True)), (50, rec(14, status="NOT_YET_RELEASED")), (50, rec(15)), (50, rec(16)),
+                         (50, rec(18, relations={"edges": [{"relationType": "PREQUEL"}]}))], [15]),
+         show(5, ["Horror"], [(5, rec(11)), (5, rec(19, "Horror"))])]
+items, why = g.rank(shows, w, {3, 4, 5})
+assert [m["id"] for m in items] == [12, 10]  # liked first; disliked lookalike, adult, unreleased, other seasons, no votes: out
+assert why[12] == ("You liked", "S4") and why[10] == ("You watched", "S3")
+assert [m["id"] for m in g.rank(shows, w, {10})[0]] == [12]
+assert [m["id"] for m in g.rank(shows, w, set(), "Drama")[0]] == [10]
+assert g.recommend({}, set()) == ([], {})
+
 app.hist = {"1": {"ts": 1}, "2": {"ts": 3, "hidden": True}, "3": {"ts": 2}}
 assert [h["ts"] for h in g.App._started(app)] == [2, 1]
 

@@ -1,6 +1,7 @@
 __pycache__/
 ani_gui_history.json
 ani_gui_bookmarks.json
+ani_gui_ratings.json
 cache/
 *.json.tmp
 *.bad

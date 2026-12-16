@@ -2,7 +2,8 @@
 Click a poster to open its page with every episode as a tile. Remembers last episode + watched episodes
 in ani_gui_history.json.
 Run: python ani_gui.py   (needs ani-cli, Git for Windows, Pillow)"""
-import base64, ctypes, io, json, os, queue, re, shutil, subprocess, tempfile, textwrap, threading, time, tkinter as tk, urllib.parse, urllib.request
+import base64, ctypes, io, json, math, os, queue, re, shutil, subprocess, tempfile, textwrap, threading, time, tkinter as tk, urllib.parse, urllib.request
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
@@ -31,12 +32,20 @@ UA = "Mozilla/5.0"  # AniList/Cloudflare rejects urllib's default agent (HTTP 40
 Q = queue.Queue()  # worker threads -> UI thread
 HIST_FILE = Path(__file__).with_name("ani_gui_history.json")
 MARK_FILE = Path(__file__).with_name("ani_gui_bookmarks.json")
+RATE_FILE = Path(__file__).with_name("ani_gui_ratings.json")  # {show id: true = liked, false = disliked}
 CACHE = Path(__file__).with_name("cache")  # covers + last trending list, so the next start is instant
 DOWNLOADS = Path.home() / "Downloads" / "CessAnime"
 WATCHED_PCT = 80  # an episode counts as watched when mpv is closed at >= this percent
 
-QUERY = """query($q:String,$s:[MediaSort]){Page(perPage:30){media(search:$q,type:ANIME,sort:$s){
-id idMal status title{romaji english} episodes averageScore coverImage{large} description(asHtml:false)}}}"""
+FIELDS = "id idMal status title{romaji english} episodes averageScore coverImage{large} description(asHtml:false)"
+QUERY = """query($q:String,$s:[MediaSort],$g:String,$st:MediaStatus){Page(perPage:30){
+media(search:$q,type:ANIME,sort:$s,genre:$g,status:$st){%s}}}""" % FIELDS
+LISTS = {"Trending now": {"s": "TRENDING_DESC"}, "For you": None, "Top rated": {"s": "SCORE_DESC"},  # tabs of the start page
+         "Most popular": {"s": "POPULARITY_DESC"}, "Airing now": {"s": "POPULARITY_DESC", "st": "RELEASING"}}
+GENRES = ["Action", "Adventure", "Comedy", "Drama", "Ecchi", "Fantasy", "Horror", "Mahou Shoujo", "Mecha", "Music", "Mystery",
+          "Psychological", "Romance", "Sci-Fi", "Slice of Life", "Sports", "Supernatural", "Thriller"]
+REC_QUERY = """query($ids:[Int]){Page(perPage:50){media(id_in:$ids){id title{romaji english} genres relations{nodes{id relations{nodes{id}}}}
+recommendations(perPage:25,sort:RATING_DESC){nodes{rating mediaRecommendation{%s genres isAdult relations{edges{relationType}}}}}}}}""" % FIELDS
 
 
 def load_json(path):
@@ -107,10 +116,62 @@ def episode_count(m, h, real=None):
     return max(12, last + 1)
 
 
-def anilist(q):
-    body = json.dumps({"query": QUERY, "variables": {"q": q or None, "s": ["POPULARITY_DESC" if q else "TRENDING_DESC"]}})
+def graphql(query, **variables):
+    body = json.dumps({"query": query, "variables": variables})
     req = urllib.request.Request("https://graphql.anilist.co", body.encode(), {"Content-Type": "application/json", "User-Agent": UA})
-    return json.load(urllib.request.urlopen(req, timeout=15))["data"]["Page"]["media"]
+    return json.load(urllib.request.urlopen(req, timeout=15))["data"]
+
+
+def anilist(**how):  # q = search text, s = order, g = genre, st = status
+    return graphql(QUERY, **how)["Page"]["media"]
+
+
+# --- recommendations: what AniList's users recommend for the shows you know, weighted by what you thought of them ---
+def taste(hist, rates):
+    """-> {show id: weight}. A like counts most, a watched show by how far you got, a dislike counts against."""
+    out = {}
+    for k, h in hist.items():
+        seen = len(h["watched"])
+        if seen or not h.get("hidden"):  # started, nothing finished and taken off the list: says nothing
+            out[int(k)] = 0.3 + 0.7 * min(1, seen / min(h["media"]["episodes"] or 12, 12))
+    out.update((int(k), 2 if like else -1) for k, like in rates.items())
+    return out
+
+
+def rank(shows, weights, skip, genre=None):
+    """shows = AniList's answer to REC_QUERY -> (media, best first; {show id: why it is suggested})."""
+    total = sum(abs(weights[s["id"]]) for s in shows)
+    genres, votes, best, media = Counter(), Counter(), {}, {}
+    for s in shows:
+        w = weights[s["id"]]
+        for g in s["genres"]:
+            genres[g] += w / total  # -1 = only in shows you dislike ... 1 = in every show you like
+        recs = [n for n in s["recommendations"]["nodes"] if n["mediaRecommendation"] and n["rating"] > 0]
+        top = max((n["rating"] for n in recs), default=0)
+        for n in recs:
+            m = n["mediaRecommendation"]
+            part = w * math.log1p(n["rating"]) / math.log1p(top)  # popular shows get far more votes: compare within one show
+            media[m["id"]] = m
+            votes[m["id"]] += part
+            if part > best.get(m["id"], (0,))[0]:
+                best[m["id"]] = (part, f"You {'liked' if w > 1 else 'watched'}", s["title"]["english"] or s["title"]["romaji"])
+    near = [r for s in shows for r in s["relations"]["nodes"]]  # other seasons of what you know already, up to two steps away
+    skip = skip | {r["id"] for r in near} | {r["id"] for n in near for r in n["relations"]["nodes"]}
+    picks = [m for i, m in media.items() if votes[i] > 0 and i not in skip and not m["isAdult"] and m["status"] != "NOT_YET_RELEASED"
+             and all(e["relationType"] != "PREQUEL" for e in m["relations"]["edges"])  # nobody starts with season 2
+             and (not genre or genre in m["genres"])]
+
+    def score(m):
+        return votes[m["id"]] + sum(genres[g] for g in m["genres"]) / max(1, len(m["genres"])) + (m["averageScore"] or 60) / 100
+    return sorted(picks, key=score, reverse=True)[:30], {i: b[1:] for i, b in best.items()}
+
+
+def recommend(weights, skip, genre=None):
+    if not weights:
+        return [], {}
+    # shortcut: only the 50 strongest shows count (AniList's limit per request), ask in several requests if that gets too few
+    ids = sorted(reversed(weights), key=lambda i: -abs(weights[i]))[:50]
+    return rank(graphql(REC_QUERY, ids=ids)["Page"]["media"], weights, skip, genre)
 
 
 def cover(m):
@@ -135,9 +196,7 @@ EP_QUERY = "query($id:Int){Media(id:$id){streamingEpisodes{title thumbnail}}}"
 def streaming_thumbs(media_id):
     """-> {episode_number: thumbnail_url} from AniList's streamingEpisodes (real episode-art where a show has it).
     Episode numbers aren't a real field there, so this is read out of the title text; falls back to listing order."""
-    body = json.dumps({"query": EP_QUERY, "variables": {"id": media_id}})
-    req = urllib.request.Request("https://graphql.anilist.co", body.encode(), {"Content-Type": "application/json", "User-Agent": UA})
-    eps = json.load(urllib.request.urlopen(req, timeout=15))["data"]["Media"]["streamingEpisodes"] or []
+    eps = graphql(EP_QUERY, id=media_id)["Media"]["streamingEpisodes"] or []
     out = {}
     for i, e in enumerate(eps, 1):
         if not e.get("thumbnail"):
@@ -236,9 +295,7 @@ def install_update():
 
 @lru_cache(None)
 def ask_mal_id(media_id):  # for shows saved by older versions, which didn't store it
-    body = json.dumps({"query": "query($id:Int){Media(id:$id){idMal}}", "variables": {"id": media_id}})
-    req = urllib.request.Request("https://graphql.anilist.co", body.encode(), {"Content-Type": "application/json", "User-Agent": UA})
-    return json.load(urllib.request.urlopen(req, timeout=15))["data"]["Media"]["idMal"]
+    return graphql("query($id:Int){Media(id:$id){idMal}}", id=media_id)["Media"]["idMal"]
 
 
 def mal_id(m):
@@ -363,6 +420,8 @@ def pill_image(text, w, h, style, hover, bg):
         img = blob(w, h, h // 2, fill=LINE if hover else SURF2, bg=bg)
     if text in ("★", "☆"):  # bookmark toggle: the UI font has no star glyph, so use the symbol font
         ImageDraw.Draw(img).text((w / 2, h / 2), text, font=symbol(24), fill="#fbbf24" if text == "★" else DIM, anchor="mm")
+    elif text in ("👍", "👎"):
+        ImageDraw.Draw(img).text((w / 2, h / 2), text, font=symbol(20), fill=FG if style == "accent" else DIM, anchor="mm")
     elif text.startswith("▶") or text.startswith("←"):  # the UI font has no play/arrow glyph, so draw it
         label, f = text[1:].strip(), font(15, True)
         tw = f.getlength(label)
@@ -711,6 +770,8 @@ class App(tk.Tk):
         self.imgs, self.pils, self.cards, self.items, self.gen, self.status = [], [], [], [], 0, None
         self.hist = load_json(HIST_FILE)
         self.marks = load_json(MARK_FILE)
+        self.genre = None  # filter of the start page
+        self.rates, self.why = load_json(RATE_FILE), {}  # likes/dislikes; show id -> reason it is suggested
         self.pool = ThreadPoolExecutor(8)  # cover download + poster drawing, off the UI thread
         self.rpool = ThreadPoolExecutor(2)  # stream lookups (heavy: many small processes), kept apart from the covers
         self.ready, self.pending, self.cur, self._pf = {}, {}, None, None  # looked-up streams, running lookups, open show+ep, timer
@@ -817,7 +878,7 @@ class App(tk.Tk):
         main.pack(fill="both", expand=True, padx=24, pady=(8, 20))
         self.browse = tk.Frame(main, bg=BG)
         self.heading = tk.Label(self.browse, text="", bg=BG, fg=FG, font=("Segoe UI Semibold", 17), anchor="w")
-        self.heading.pack(fill="x", pady=(0, 6))
+        self.tabs = tk.Frame(self.browse, bg=BG)  # in place of the heading on the start page
         self.grid_fc = FlowCanvas(self.browse, tile_w=W)
         self.grid_fc.pack(fill="both", expand=True)
         self.browse.pack(fill="both", expand=True)
@@ -826,11 +887,62 @@ class App(tk.Tk):
     # --- browse grid ---
     def go_home(self):
         self.search_bar.entry.delete(0, "end")
-        self.search()  # empty search = trending
+        self.genre = None
+        self.show_list("Trending now")
 
     def search(self):
         q = self.search_bar.get()
-        self.load(lambda: anilist(q), f"Results for “{q}”" if q else "Trending now", None if q else trending_cache())
+        if not q:
+            return self.go_home()
+        self.load(lambda: anilist(q=q, s="POPULARITY_DESC"), f"Results for “{q}”")
+
+    def show_list(self, name):  # a tab of the start page
+        if name == "For you":
+            return self.show_for_you()
+        how = {**LISTS[name], **({"g": self.genre} if self.genre else {})}
+        self.load(lambda: anilist(**how), name, trending_cache() if name == "Trending now" and not self.genre else None)
+
+    def _build_tabs(self, current):
+        for w in self.tabs.winfo_children():
+            w.destroy()
+        for name in LISTS:
+            Pill(self.tabs, name, lambda name=name: self.show_list(name), h=36, style="accent" if name == current else "ghost").pack(side="left", padx=(0, 8))
+        menu = tk.Menu(self.tabs, tearoff=0, bg=SURF2, fg=FG, activebackground=ACC, activeforeground=FG, bd=0, font=("Segoe UI", 10))
+        for g in (None, *GENRES):
+            menu.add_command(label=g or "All genres", command=lambda g=g: self._pick_genre(g, current))
+        pill = Pill(self.tabs, self.genre or "All genres", lambda: menu.tk_popup(pill.winfo_rootx(), pill.winfo_rooty() + 40), h=36,
+                    style="accent" if self.genre else "ghost")
+        pill.pack(side="right")
+
+    def _pick_genre(self, genre, current):
+        self.genre = genre
+        self.show_list(current)
+
+    def show_for_you(self):
+        weights, skip, genre = taste(self.hist, self.rates), self._known(), self.genre
+
+        def fetch():
+            items, self.why = recommend(weights, skip, genre)
+            return items
+        self.load(fetch, "For you")
+
+    def _known(self):
+        return {int(k) for k in (*self.hist, *self.rates, *self.marks)}
+
+    def rate(self, m, like):
+        k = str(m["id"])
+        if self.rates.get(k) is like:
+            del self.rates[k]  # second click takes it back
+        else:
+            self.rates[k] = like
+        save_json(RATE_FILE, self.rates)
+        self._refresh_tiles()  # the thumbs on the show page itself
+
+    def _rate_card(self, i, like):
+        self.rate(self.items[i], like)
+        self._drop_card(i)
+        if not any(m["id"] for m in self.items):
+            self.show_for_you()  # all rated: next round
 
     def show_bookmarks(self):
         marked = sorted(self.marks.values(), key=lambda b: -b["ts"])
@@ -846,11 +958,14 @@ class App(tk.Tk):
     def _remove_started(self, i):  # off the list only: the watched episodes are kept
         self.hist[str(self.items[i]["id"])]["hidden"] = True
         save_json(HIST_FILE, self.hist)
-        self.items[i] = {"id": None}  # the other cards keep their numbers
-        self.grid_fc.drop(self.cards[i])
+        self._drop_card(i)
         self._refresh_continue_card()
         if not self._started():
             self.show_watching()  # says that the list is empty
+
+    def _drop_card(self, i):
+        self.items[i] = {"id": None}  # the other cards keep their numbers
+        self.grid_fc.drop(self.cards[i])
 
     def load(self, fetch, heading, cache=None):
         """fetch() -> list of media. cache = (read, write): show the cached list at once, then refresh it in the background."""
@@ -858,6 +973,10 @@ class App(tk.Tk):
         self.gen += 1
         gen = self.gen
         self.heading.configure(text=heading)
+        self._build_tabs(heading)
+        on, off = (self.tabs, self.heading) if heading in LISTS else (self.heading, self.tabs)
+        off.pack_forget()
+        on.pack(fill="x", pady=(0, 6), before=self.grid_fc)
         self.imgs, self.pils, self.cards, self.items = [], [], [], []
         self.grid_fc.set_tiles([])
         tk.Label(self.grid_fc.tiles, text="Loading…", bg=BG, fg=DIM, font=("Segoe UI", 12)).grid(pady=40, padx=8)
@@ -1122,7 +1241,8 @@ class App(tk.Tk):
         self.items, self.pils, self.imgs = items, [None] * len(items), [None] * len(items)
         self.cards = []
         if not items:
-            self.grid_fc.set_tiles([tk.Label(self.grid_fc.tiles, text="Nothing here yet", bg=BG, fg=DIM, font=("Segoe UI", 12))])
+            text = "No suggestions yet. Like a few shows or watch some episodes first." if self.heading["text"] == "For you" and not self.genre else "Nothing here yet"
+            self.grid_fc.set_tiles([tk.Label(self.grid_fc.tiles, text=text, bg=BG, fg=DIM, font=("Segoe UI", 12))])
             return
         frames = []
         for i, m in enumerate(items):
@@ -1135,11 +1255,12 @@ class App(tk.Tk):
             f.sub = tk.Label(f, bg=BG, anchor="w", font=("Segoe UI", 9), **self._card_text(m))
             f.sub.pack(fill="x")
             if self.heading["text"] == "Continue watching":
-                x = tk.Label(f.sub, text="✕", bg=BG, fg=DIM, font=("Segoe UI Symbol", 10), padx=6, cursor="hand2")
-                x.place(relx=1, rely=0.5, anchor="e")
-                x.bind("<Button-1>", lambda e, i=i: self._remove_started(i))
-                x.bind("<Enter>", lambda e, x=x: x.configure(fg=BAD))
-                x.bind("<Leave>", lambda e, x=x: x.configure(fg=DIM))
+                self._card_button(f.sub, "✕", BAD, 0, lambda i=i: self._remove_started(i))
+            elif self.heading["text"] == "For you":
+                because, show = self.why[m["id"]]
+                f.sub.configure(text=f"{because}\n{show if len(show) <= 17 else show[:16].rstrip() + '…'}", justify="left")
+                self._card_button(f.sub, "👍", ACC2, -26, lambda i=i: self._rate_card(i, True))
+                self._card_button(f.sub, "👎", BAD, 0, lambda i=i: self._rate_card(i, False))
             f.pic = pic
             frames.append(f)
             self.cards.append(f)
@@ -1148,6 +1269,13 @@ class App(tk.Tk):
                 w.bind("<Enter>", lambda e, i=i: self._hover(i, True))
                 w.bind("<Leave>", lambda e, i=i: self._hover(i, False))
         self.grid_fc.set_tiles(frames)
+
+    def _card_button(self, parent, text, color, x, cmd):
+        b = tk.Label(parent, text=text, bg=BG, fg=DIM, font=("Segoe UI Symbol", 10), padx=6, cursor="hand2")
+        b.place(relx=1, x=x, rely=0.5, anchor="e")
+        b.bind("<Button-1>", lambda e: cmd())
+        b.bind("<Enter>", lambda e: b.configure(fg=color))
+        b.bind("<Leave>", lambda e: b.configure(fg=DIM))
 
     def _poster(self, i, hover):
         m = self.items[i]
@@ -1285,6 +1413,9 @@ class App(tk.Tk):
         Pill(row, f"▶  Play episode {self.cur[1]}", lambda: self._start_play(m, self.cur[1]), h=48, style="accent").pack(side="left")
         SubDub(row, self.dub, self._set_dub).pack(side="left", padx=(10, 0))
         Pill(row, "★" if str(m["id"]) in self.marks else "☆", lambda: self.toggle_mark(m), w=48, h=48, style="solid").pack(side="left", padx=10)
+        for text, like in (("👍", True), ("👎", False)):
+            Pill(row, text, lambda like=like: self.rate(m, like), w=48, h=48,
+                 style="accent" if self.rates.get(str(m["id"])) is like else "solid").pack(side="left", padx=(0, 10))
         Pill(row, "Download", lambda: download(self, m, self.cur[1]), h=48, style="ghost").pack(side="left")
 
         if h and h["watched"]:
@@ -1406,6 +1537,8 @@ class App(tk.Tk):
             self.show_bookmarks()  # this show's star was changed
         elif self.heading["text"] == "Continue watching" and self.items[0]["id"] != self._started()[0]["media"]["id"]:
             self.show_watching()  # this show was just watched: it belongs at the front now
+        elif self.heading["text"] == "For you" and self._known() & {m["id"] for m in self.items}:
+            self.show_for_you()  # this show was just rated, saved or watched: suggest with that in mind
         else:
             self._show_browse()
 

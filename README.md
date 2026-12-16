@@ -18,7 +18,9 @@ It then starts the app and adds a **CessAnime** shortcut to your desktop and Sta
 
 ## Use it
 
-- Type a title and press Enter. Results are sorted by popularity; the start page shows what is trending.
+- Type a title and press Enter. Results are sorted by popularity.
+- The start page has tabs: **Trending now**, **For you**, **Top rated** (of all time), **Most popular** and **Airing now**.
+  The button on the right limits each of them to one genre.
 - Click a poster to open its page: a synopsis, watched progress, and every episode listed top to bottom.
   Click an episode to play it. **SUB / DUB** next to Play switches between Japanese and English audio. On DUB, episodes without an
   English dub are greyed out.
@@ -29,10 +31,12 @@ It then starts the app and adds a **CessAnime** shortcut to your desktop and Sta
 - **Fast start:** the app looks up the stream before you press Play: for the episode Play points at, the one under the mouse,
   and the next one while you watch.
 - **Bookmarks:** press the star next to Play to save a show; the **Bookmarks** button in the top bar lists them. Bookmarked posters carry a gold star.
+- **For you** suggests shows, based on what you watched and liked, and says why. Press 👍 or 👎
+  on a show's page or under a suggestion; likes count most, and shows similar to ones you dislike move down. A second click takes it back.
 - **Download** saves the episode Play points at, in the chosen language, to `Downloads\CessAnime`. Right-click any episode in the list to download that one.
 - Click the logo to get back to the start page.
 
-Your history and bookmarks are stored next to the app in `%LOCALAPPDATA%\CessAnime` (`ani_gui_history.json`, `ani_gui_bookmarks.json`).
+Your history, bookmarks and likes are stored next to the app in `%LOCALAPPDATA%\CessAnime` (`ani_gui_history.json`, `ani_gui_bookmarks.json`, `ani_gui_ratings.json`).
 Covers and the last trending list are cached in its `cache` folder, so the app opens fast after the first start.
 
 ## Notes
