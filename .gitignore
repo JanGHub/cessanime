@@ -5,3 +5,4 @@ ani_gui_ratings.json
 cache/
 *.json.tmp
 *.bad
+build/

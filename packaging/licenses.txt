@@ -1,0 +1,11 @@
+CessAnime comes with these programs, unchanged:
+
+mpv 0.42.0 (player), GPL v2 or later
+  Program and source code: https://github.com/mpv-player/mpv/releases/tag/v0.42.0
+
+FFmpeg 9.1 essentials build by gyan.dev (downloads), GPL v3
+  Program: https://github.com/GyanD/codexffmpeg/releases/tag/9.1
+  Source code: https://ffmpeg.org/releases/
+
+License texts: https://www.gnu.org/licenses/
+Also inside: Python (PSF License), Tcl/Tk (BSD style), Pillow (MIT-CMU)

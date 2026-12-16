@@ -33,7 +33,7 @@ It then starts the app and adds a **CessAnime** shortcut to your desktop and Sta
 - **Bookmarks:** press the star next to Play to save a show; the **Bookmarks** button in the top bar lists them. Bookmarked posters carry a gold star.
 - **For you** suggests shows, based on what you watched and liked, and says why. Press 👍 or 👎
   on a show's page or under a suggestion; likes count most, and shows similar to ones you dislike move down. A second click takes it back.
-- **Download** saves the episode Play points at, in the chosen language, to `Downloads\CessAnime`. Right-click any episode in the list to download that one.
+- **Download** saves the episode Play points at, in the chosen language, to `Downloads\CessAnime`; the show's page tells how far it is. Right-click any episode in the list to download that one.
 - Click the logo to get back to the start page.
 
 Your history, bookmarks and likes are stored next to the app in `%LOCALAPPDATA%\CessAnime` (`ani_gui_history.json`, `ani_gui_bookmarks.json`, `ani_gui_ratings.json`).
@@ -44,5 +44,5 @@ Covers and the last trending list are cached in its `cache` folder, so the app o
 - The streams come from the third-party site ani-cli uses. Check what is legal where you live. If that site is down, nothing plays.
 - Not every episode has an English dub (a few have only the dub); the app then says so. Now and then the site labels one wrongly.
 - For an airing show, the list corrects itself to the episodes that are really out a few seconds after you open the page.
-- Only one window runs at a time: starting the app again replaces the open one.
+- Only one window runs at a time: starting the app again brings the open one to the front.
 - To remove it: delete `%LOCALAPPDATA%\CessAnime` and the two shortcuts. `scoop uninstall ani-cli mpv fzf yt-dlp ffmpeg` removes the tools.

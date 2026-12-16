@@ -58,8 +58,10 @@ assert "broken link" in fails(False, MASTER.replace("aud/a0/index.m3u8", "file:/
 
 g.DOWNLOADS = Path("D")
 cmd, subs, _, name = g.download_args(play(True))
-assert name == "A_ B Episode 1" and subs and cmd.count("-i") == 2 and "1:a:0" in cmd and cmd[-1] == str(Path("D/A_ B Episode 1.mp4"))
+assert name == "A_ B Episode 1" and subs and cmd.count("-i") == 2 and "1:a:0" in cmd and cmd[-1] == str(Path("D/A_ B Episode 1.part.mp4"))
 assert "0:a:0" in g.download_args(play(True, MUXED))[0]
+assert list(g.progress(["  Duration: 00:10:00.00, start", "Duration: 00:09:59.00", "[hls] Opening x", "size=1 time=00:01:00.50 bitrate",
+                        "time=00:01:01.00", "time=N/A", "time=00:10:00.00"])) == [10, 100]
 
 for out in (0, 1, 2, 12, 1180):
     g.player_config = lambda mal, ep, dub: ep <= out
@@ -108,6 +110,10 @@ assert g.recommend({}, set()) == ([], {})
 app.hist = {"1": {"ts": 1}, "2": {"ts": 3, "hidden": True}, "3": {"ts": 2}}
 assert [h["ts"] for h in g.App._started(app)] == [2, 1]
 
+g.fetch = lambda url: b"1.0.8\n"
+for g.VERSION, newer in (("1.0.8", False), ("1.0.7", True)):
+    assert g.update_available() == newer
+g.VERSION = None  # not the packaged program
 with tempfile.TemporaryDirectory() as d:
     mine, g.__file__ = g.__file__, str(Path(d) / "ani_gui.py")
     Path(g.__file__).write_bytes(b"a\r\nb")

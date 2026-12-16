@@ -1,8 +1,8 @@
 """CessAnime: desktop window for watching anime. Search/trending via AniList, streams from ani-cli's source, player mpv.
 Click a poster to open its page with every episode as a tile. Remembers last episode + watched episodes
 in ani_gui_history.json.
-Run: python ani_gui.py   (needs ani-cli, Git for Windows, Pillow)"""
-import base64, ctypes, io, json, math, os, queue, re, shutil, subprocess, tempfile, textwrap, threading, time, tkinter as tk, urllib.parse, urllib.request
+Users get it as CessAnime.exe (packaging/build.ps1). From source: python ani_gui.py   (needs Pillow, mpv, ffmpeg)"""
+import base64, ctypes, io, json, math, os, queue, re, shutil, subprocess, sys, tempfile, textwrap, threading, time, tkinter as tk, urllib.parse, urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
@@ -16,24 +16,16 @@ FG, DIM, ACC, ACC2, BAD = "#f1f1f7", "#9494ab", "#8b5cf6", "#ec4899", "#ff6b81"
 OFF = "#5c5c70"  # text of something you can't pick
 W, H, GAP = 170, 245, 16                      # poster size, spacing between cards
 
-# --- ani-cli plumbing ---
-ANI = shutil.which("ani-cli.cmd") or shutil.which("ani-cli")
-# Plain "bash" on PATH is often WSL's bash.exe in System32 (fails without Hyper-V), so use Git for Windows' bash.
-# `git --exec-path` is <git root>/mingw64/libexec/git-core for both the installer and scoop's portable Git (whose
-# git.exe is only a shim, so the location of git.exe itself says nothing).
-GIT = Path(subprocess.check_output(["git", "--exec-path"], text=True, creationflags=subprocess.CREATE_NO_WINDOW).strip()).parents[2]
-BASH = str(GIT / "usr" / "bin" / "bash.exe")
-# Without a UTF-8 locale, sed needs over 30 s for the episode list of a 500-episode show (and minutes for One Piece).
-ENV = {**os.environ, "LC_ALL": "C.UTF-8", "PATH": f"{GIT}/mingw64/bin;{GIT}/usr/bin;" + os.environ["PATH"]}
-# The scoop shim's first line is "@rem <path to the real ani-cli script>". Calling bash on it directly skips cmd.exe,
-# which mangled titles containing : ' ( ) and similar.
-SCRIPT = open(ANI, encoding="utf-8", errors="replace").readline().split(None, 1)[1].strip() if ANI else None
+HERE = Path(__file__).parent  # program files; replaced by every update
+# The installed program keeps what you did apart from its own files, so an update or uninstall can't touch it.
+DATA = Path(os.environ["LOCALAPPDATA"]) / "CessAnime" if getattr(sys, "frozen", False) else HERE
+VERSION = (HERE / "version.txt").read_text().strip() if (HERE / "version.txt").exists() else None  # None = run from source
 UA = "Mozilla/5.0"  # AniList/Cloudflare rejects urllib's default agent (HTTP 403, code 1010)
 Q = queue.Queue()  # worker threads -> UI thread
-HIST_FILE = Path(__file__).with_name("ani_gui_history.json")
-MARK_FILE = Path(__file__).with_name("ani_gui_bookmarks.json")
-RATE_FILE = Path(__file__).with_name("ani_gui_ratings.json")  # {show id: true = liked, false = disliked}
-CACHE = Path(__file__).with_name("cache")  # covers + last trending list, so the next start is instant
+HIST_FILE = DATA / "ani_gui_history.json"
+MARK_FILE = DATA / "ani_gui_bookmarks.json"
+RATE_FILE = DATA / "ani_gui_ratings.json"  # {show id: true = liked, false = disliked}
+CACHE = DATA / "cache"  # covers + last trending list, so the next start is instant
 DOWNLOADS = Path.home() / "Downloads" / "CessAnime"
 WATCHED_PCT = 80  # an episode counts as watched when mpv is closed at >= this percent
 
@@ -232,23 +224,51 @@ def fallback_thumb(poster, n):
 
 # Playing takes two steps: look the stream up, then open it in mpv. The window does the lookup ahead of time (App._prefetch),
 # so Play only has to start mpv. stream() asks the player site ani-cli uses directly, by the show's MyAnimeList id: always
-# the right season, in well under a second. If that doesn't work, ani-cli looks it up by title (resolve): it runs this
-# script in place of mpv, which prints the final player arguments (referrer, subtitles, link) instead of playing.
+# the right season, in well under a second. If that doesn't work and ani-cli is installed, that looks it up by title (resolve):
+# it runs this script in place of mpv, which prints the final player arguments (referrer, subtitles, link) instead of playing.
 CAPTURE = Path(tempfile.gettempdir()) / "ani_gui_mpv_capture.sh"  # the name must contain "mpv" so ani-cli treats it as mpv
 CAPTURE_SRC = b'#!/usr/bin/env bash\nprintf "@@ANIARGS@@"\nprintf "%s\\0" "$@"\n'
-MPV = shutil.which("mpv") or "mpv"
+
+
+def tool(name):  # the one that comes with the program, else an installed one
+    own = HERE / "bin" / f"{name}.exe"
+    return str(own) if own.exists() else shutil.which(name) or name
+
+
+MPV = tool("mpv")
 READY_TTL = 600  # seconds a looked-up stream link is trusted before it is looked up again
+
+
+@lru_cache(None)
+def ani_cli():
+    """-> (Git's bash, ani-cli's script, environment), or None if it isn't installed."""
+    ani = shutil.which("ani-cli.cmd") or shutil.which("ani-cli")
+    if not ani or not shutil.which("git"):
+        return None
+    # Plain "bash" on PATH is often WSL's bash.exe in System32 (fails without Hyper-V), so use Git for Windows' bash.
+    # `git --exec-path` is <git root>/mingw64/libexec/git-core for both the installer and scoop's portable Git (whose
+    # git.exe is only a shim, so the location of git.exe itself says nothing).
+    git = Path(subprocess.check_output(["git", "--exec-path"], text=True, creationflags=subprocess.CREATE_NO_WINDOW).strip()).parents[2]
+    # Without a UTF-8 locale, sed needs over 30 s for the episode list of a 500-episode show (and minutes for One Piece).
+    env = {**os.environ, "LC_ALL": "C.UTF-8", "PATH": f"{git}/mingw64/bin;{git}/usr/bin;" + os.environ["PATH"]}
+    # The scoop shim's first line is "@rem <path to the real ani-cli script>". Calling bash on it directly skips cmd.exe,
+    # which mangled titles containing : ' ( ) and similar.
+    with open(ani, encoding="utf-8", errors="replace") as f:
+        return str(git / "usr" / "bin" / "bash.exe"), f.readline().split(None, 1)[1].strip(), env
 
 
 def resolve(title, ep, dub):
     """-> the mpv arguments for an episode without playing it. Raises RuntimeError with ani-cli's message on failure."""
+    if not ani_cli():
+        raise RuntimeError("the streaming site doesn't have this show or is not answering, try again later")
+    bash, script, env = ani_cli()
     if not CAPTURE.exists() or CAPTURE.read_bytes() != CAPTURE_SRC:
         CAPTURE.write_bytes(CAPTURE_SRC)
-    env = {**ENV, "ANI_CLI_PLAYER": "/tmp/" + CAPTURE.name, "ANI_CLI_NO_DETACH": "1", "ANI_CLI_EXIT_AFTER_PLAY": "1",
+    env = {**env, "ANI_CLI_PLAYER": "/tmp/" + CAPTURE.name, "ANI_CLI_NO_DETACH": "1", "ANI_CLI_EXIT_AFTER_PLAY": "1",
            "ANI_CLI_LOG": "0", "ANI_CLI_HIST_DIR": "/tmp/ani_gui_hist"}  # own history dir: a lookup is not a watch
     # shortcut: -S 1 is the first search hit, may be a sibling season, and ani-cli 5.1 leaves out separate sound; only matters
     # when stream() can't do it. Upgrade = compare titles with ani-cli's result list.
-    p = subprocess.run([BASH, SCRIPT, "-S", "1", "-e", str(ep), *(["--dub"] if dub else []),
+    p = subprocess.run([bash, script, "-S", "1", "-e", str(ep), *(["--dub"] if dub else []),
                         urllib.parse.quote_plus(title)], capture_output=True,  # ani-cli puts it into the search link as is
                        stdin=subprocess.DEVNULL, env=env, creationflags=subprocess.CREATE_NO_WINDOW, timeout=120)
     out, found, tail = p.stdout.decode("utf-8", "replace").partition("@@ANIARGS@@")
@@ -274,9 +294,12 @@ def fetch(url, ref=""):
 
 
 REPO = "https://raw.githubusercontent.com/JanGHub/cessanime/main/"
+RELEASE = "https://github.com/JanGHub/cessanime/releases/latest/download/"
 
 
 def update_available():
+    if VERSION:
+        return fetch(RELEASE + "version.txt").decode().strip() != VERSION
     me = Path(__file__)
     if me.with_name(".git").exists():
         return False  # the project folder: it differs because it is ahead of GitHub
@@ -284,13 +307,19 @@ def update_available():
 
 
 def install_update():
-    """Runs the installer unseen. It replaces the program file and starts the new version, which closes this window."""
-    env = {**os.environ, "ANI_GUI_DIR": str(Path(__file__).parent), "ANI_GUI_NO_SHORTCUT": "1"}  # shortcuts are there already
+    """For an installed script: runs install.ps1 unseen. It replaces the file, closes this window and starts the new version."""
+    env = {**os.environ, "ANI_GUI_DIR": str(HERE), "ANI_GUI_NO_SHORTCUT": "1"}  # shortcuts are there already
     p = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
                         f"try {{ irm {REPO}install.ps1 | iex }} catch {{ Write-Host \"@@$_\"; exit 1 }}"], env=env, timeout=900,
                        stdin=subprocess.DEVNULL, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
     if p.returncode:
         raise RuntimeError(p.stdout.decode("utf-8", "replace").rpartition("@@")[2].strip()[:500] or "the installer stopped")
+
+
+def fetch_update():
+    f = Path(tempfile.gettempdir()) / "CessAnime-Setup.exe"
+    f.write_bytes(fetch(RELEASE + f.name))
+    return f
 
 
 @lru_cache(None)
@@ -507,12 +536,23 @@ class SubDub(tk.Label):
 
 
 def logo_image(size):
-    """App mark: gradient rounded square with a centered play triangle, echoing the episode-row play badge."""
-    img = blob(size, size, round(size * 0.32), grad=(ACC, ACC2))
-    r = size * 0.24
-    cx, cy = size / 2 + size * 0.03, size / 2
-    ImageDraw.Draw(img).polygon([(cx - r * 0.55, cy - r), (cx - r * 0.55, cy + r), (cx + r * 1.05, cy)], fill="white")
-    return img
+    """App mark: a bold C with an anime sparkle in its opening. After a change, make ani.ico again:
+    sizes = [256, 64, 48, 32, 24, 16]; a, *b = map(logo_image, sizes); a.save("ani.ico", sizes=[(n, n) for n in sizes], append_images=b)"""
+    s = 1024  # drawn big and scaled down, so it is smooth at every size
+    down = Image.linear_gradient("L").resize((s, s))
+    img = Image.composite(Image.new("RGB", (s, s), ACC2), Image.new("RGB", (s, s), "#6d3df5"), Image.blend(down, down.rotate(90), 0.5))
+    d = ImageDraw.Draw(img)
+    cx, cy, r, w = 490, 512, 335, 138  # the C: middle, outer radius, thickness
+    d.arc((cx - r, cy - r, cx + r, cy + r), 56, 304, fill="white", width=w)
+    for a in (56, 304):  # round ends
+        x, y = cx + (r - w / 2) * math.cos(math.radians(a)), cy + (r - w / 2) * math.sin(math.radians(a))
+        d.ellipse((x - w / 2, y - w / 2, x + w / 2, y + w / 2), fill="white")
+    star = [(math.cos(math.radians(a)), math.sin(math.radians(a))) for a in range(0, 360, 3)]
+    d.polygon([(705 + 170 * math.copysign(abs(x) ** 3, x), 512 + 170 * math.copysign(abs(y) ** 3, y)) for x, y in star], fill="#ffe27a")
+    mask = Image.new("L", (s, s), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, s - 1, s - 1), 250, fill=255)
+    img.putalpha(mask)
+    return img.resize((size, size), Image.LANCZOS)
 
 
 def continue_card_image(poster, title, ep, hover):
@@ -766,7 +806,7 @@ class App(tk.Tk):
         self.geometry("1320x800")
         self.minsize(980, 620)
         try:
-            self.iconbitmap(str(Path(__file__).with_name("ani.ico")))
+            self.iconbitmap(str(HERE / "ani.ico"))
         except tk.TclError:
             pass  # icon file missing: keep the default feather
         self.configure(bg=BG)
@@ -784,6 +824,7 @@ class App(tk.Tk):
         self._thumbs_cache = {}  # id -> {episode: thumbnail url}, fetched from AniList once per show per session
         self.starting = None  # (show id, episode, dub) from the click until that player is closed
         self.playing, self.closing = 0, False
+        self.downloads = {}  # running ffmpeg -> the unfinished file it writes
         self.ep_page, self.ep_imgs, self._rl = None, {}, None  # open show: chosen block of episodes, its thumbnails, resize timer
         self.dub = False  # kept here because the switch is rebuilt with every show page
         self.dubs = {}  # (show id, episode) -> (timestamp, has a dub; None while that is being looked up)
@@ -820,24 +861,51 @@ class App(tk.Tk):
         self.update_pill = Pill(self.bookmarks_pill.master, text, cmd, style="accent")
         self.update_pill.pack(side="right", padx=(10, 0), before=self.bookmarks_pill)  # = right of it
 
+    def _busy(self):  # an update restarts the program: the episode would not count as watched, the download would be lost
+        if self.playing or self.downloads:
+            messagebox.showinfo("CessAnime", "Please close the player and let downloads finish first, then update.", parent=self)
+            return True
+
     def _update(self):
-        if self.playing:  # the restart would lose that this episode was watched
-            messagebox.showinfo("CessAnime", "Please close the player first, then update.", parent=self)
+        if self._busy():
             return
         self._update_pill("Updating…", lambda: None)
 
         def work():
             try:
-                install_update()
+                if VERSION:
+                    Q.put(("setup", None, fetch_update()))
+                else:
+                    install_update()
             except Exception as e:
                 Q.put(("update", None, str(e)))
         threading.Thread(target=work, daemon=True).start()
 
+    def _on_setup(self, setup):
+        if self._busy():  # started while the update was loading
+            return self._on_update(None)
+        try:  # replaces the program files and starts the new version; a deleted desktop icon stays deleted
+            subprocess.Popen([setup, "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/MERGETASKS=!desktopicon"])
+        except OSError as e:
+            return self._on_update(str(e))
+        self._close()
+
     def _close(self):
+        if self.downloads and not self.closing and not messagebox.askokcancel(
+                "CessAnime", "A download is still running. Close anyway and cancel it?", parent=self):
+            return
         if self.playing and not self.closing:  # stay in the background until the player closes, to still note the episode as watched
             self.closing = True
             self.withdraw()
             return
+        for p, part in list(self.downloads.items()):
+            # with its children: scoop's ffmpeg.exe is only a starter for the real one
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+            try:
+                p.wait(5)
+                part.unlink(missing_ok=True)
+            except (OSError, subprocess.TimeoutExpired):
+                pass  # a leftover .part file must not keep the window from closing
         self.pool.shutdown(wait=False, cancel_futures=True)
         self.rpool.shutdown(wait=False, cancel_futures=True)
         self.destroy()
@@ -1561,15 +1629,28 @@ def download_args(args):
     opt = dict(a[2:].split("=", 1) for a in args[:-1] if "=" in a)
     name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", opt["force-media-title"])
     inputs = [args[-1], *([opt["audio-file"]] if "audio-file" in opt else [])]
-    cmd = ["ffmpeg", "-y", "-v", "error", "-stats"]
+    cmd = [tool("ffmpeg"), "-y", "-hide_banner"]
     for url in inputs:
         cmd += [*(["-extension_picky", "0"] if ".m3u8" in url else []), "-referer", opt["referrer"],
                 *(["-headers", opt["http-header-fields"] + "\r\n"] if "http-header-fields" in opt else []), "-i", url]
-    return ([*cmd, "-map", "0:v:0", "-map", f"{len(inputs) - 1}:a:0", "-c", "copy", str(DOWNLOADS / (name + ".mp4"))], opt.get("sub-file"), opt["referrer"], name)
+    return ([*cmd, "-map", "0:v:0", "-map", f"{len(inputs) - 1}:a:0", "-c", "copy", str(DOWNLOADS / (name + ".part.mp4"))], opt.get("sub-file"), opt["referrer"], name)
+
+
+def progress(lines):
+    """ffmpeg's messages -> percent done, each time it changes."""
+    total, last = 0, None
+    for line in lines:
+        for what, h, mi, s in re.findall(r"(Duration: |time=)(\d+):(\d+):([\d.]+)", line):
+            secs = int(h) * 3600 + int(mi) * 60 + float(s)
+            if what != "time=":
+                total = max(total, secs)  # video and sound are separate inputs
+            elif total and (pct := min(100, int(100 * secs / total))) != last:
+                last = pct
+                yield pct
 
 
 def download(app, m, ep):
-    """Saves in a visible console for the progress. Not ani-cli -d: that saves newer shows without sound."""
+    """Saves in the background, the progress is shown on the show's page."""
     dub = app.dub
 
     def work():
@@ -1579,11 +1660,21 @@ def download(app, m, ep):
             DOWNLOADS.mkdir(parents=True, exist_ok=True)
             if subs:
                 (DOWNLOADS / (name + ".vtt")).write_bytes(fetch(subs, ref))
-            p = subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE, env=ENV)
-            Q.put(("status", None, (m["id"], f"Downloading episode {ep}…")))
-            if p.wait():
-                Path(cmd[-1]).unlink(missing_ok=True)  # half a video is of no use
-                raise RuntimeError(f"the download of episode {ep} stopped early")
+            part = Path(cmd[-1])
+            if part in app.downloads.values():
+                raise RuntimeError(f"episode {ep} is already being downloaded")
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                 encoding="utf-8", errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
+            app.downloads[p] = part
+            try:
+                for pct in progress(p.stderr):
+                    Q.put(("status", None, (m["id"], f"Downloading episode {ep}… {pct}%")))
+                if p.wait():
+                    part.unlink(missing_ok=True)  # half a video is of no use
+                    raise RuntimeError(f"the download of episode {ep} stopped early")
+                os.replace(part, DOWNLOADS / (name + ".mp4"))
+            finally:
+                del app.downloads[p]
             Q.put(("status", None, (m["id"], f"Episode {ep} saved in {DOWNLOADS}")))
         except Exception as e:
             Q.put(("status", None, (m["id"], "Failed: " + str(e))))
@@ -1595,27 +1686,34 @@ def fail(msg):  # started by the shortcut there is no console to print to
     raise SystemExit(1)
 
 
-def close_running():
-    """A new start replaces a window that is still open: two at once would overwrite each other's watch history."""
+def use_running(replace):
+    """-> True if a window is open already (then brought to the front): two would overwrite each other's watch history.
+    After an update the open window is the old version: replace = close it."""
     user32 = ctypes.windll.user32
     for _ in range(50):
         hwnd = user32.FindWindowW("TkTopLevel", "CessAnime")
         if not hwnd:
-            return
-        user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            return False
+        if user32.IsWindowVisible(hwnd) and not replace:
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # restore
+            user32.SetForegroundWindow(hwnd)
+            return True
+        user32.PostMessageW(hwnd, 0x0010, 0, 0)  # closed, only waiting for the player: end it for good
         time.sleep(0.1)
+    return False
 
 
 if __name__ == "__main__":
-    if not ANI:
-        fail("ani-cli is missing. Please run the install command again.")
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)  # crisp text on high-DPI screens
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("JanGHub.CessAnime")  # own taskbar icon, not python's
     except Exception:
         pass
-    close_running()
+    if use_running("--replace" in sys.argv):
+        raise SystemExit
     try:
+        DATA.mkdir(exist_ok=True)
         App().mainloop()
         os._exit(0)  # everything is saved; don't wait for lookups that are still running
     except RuntimeError as e:  # history file locked

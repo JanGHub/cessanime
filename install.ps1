@@ -62,5 +62,6 @@
     }
 
     Say "Done. Starting CessAnime - next time use the 'CessAnime' shortcut on your desktop."
-    if (-not $env:ANI_GUI_NO_START) { Start-Process $pyw -ArgumentList "`"$script`"" -WorkingDirectory $Dir }
+    # --replace: close a window of the old version instead of just bringing it to the front
+    if (-not $env:ANI_GUI_NO_START) { Start-Process $pyw -ArgumentList "`"$script`" --replace" -WorkingDirectory $Dir }
 }
