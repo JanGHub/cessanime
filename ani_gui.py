@@ -686,6 +686,11 @@ class FlowCanvas(tk.Frame):
         if self.cols:
             self._layout()
 
+    def drop(self, frame):
+        self._frames.remove(frame)
+        frame.destroy()
+        self._layout()
+
     def _layout(self):
         for i, f in enumerate(getattr(self, "_frames", [])):
             f.grid(row=i // self.cols, column=i % self.cols, padx=self.gap // 2, pady=self.gap // 2, sticky="n")
@@ -831,9 +836,21 @@ class App(tk.Tk):
         marked = sorted(self.marks.values(), key=lambda b: -b["ts"])
         self.load(lambda: [b["media"] for b in marked], "Your bookmarks")
 
+    def _started(self):  # what Continue watching lists, latest first
+        return sorted((h for h in self.hist.values() if not h.get("hidden")), key=lambda h: -h["ts"])
+
     def show_watching(self):
-        started = sorted(self.hist.values(), key=lambda h: -h["ts"])
+        started = self._started()
         self.load(lambda: [h["media"] for h in started], "Continue watching")
+
+    def _remove_started(self, i):  # off the list only: the watched episodes are kept
+        self.hist[str(self.items[i]["id"])]["hidden"] = True
+        save_json(HIST_FILE, self.hist)
+        self.items[i] = {"id": None}  # the other cards keep their numbers
+        self.grid_fc.drop(self.cards[i])
+        self._refresh_continue_card()
+        if not self._started():
+            self.show_watching()  # says that the list is empty
 
     def load(self, fetch, heading, cache=None):
         """fetch() -> list of media. cache = (read, write): show the cached list at once, then refresh it in the background."""
@@ -1040,6 +1057,7 @@ class App(tk.Tk):
             self.status.configure(text="Starting…", fg=DIM)
         hh = self.hist.setdefault(str(m["id"]), {"media": m, "watched": [], "last": n, "ts": 0})
         hh["last"], hh["ts"] = n, time.time()  # remember where you are even if you stop early
+        hh.pop("hidden", None)  # back on the Continue watching list
         save_json(HIST_FILE, self.hist)
         self._redraw_card(m)
         self.play_ep(m, n)
@@ -1051,10 +1069,11 @@ class App(tk.Tk):
         return resume_ep(m, h, self.real_eps.get(m["id"], (0, None))[1])
 
     def _refresh_continue_card(self):
-        if not self.hist:
+        started = self._started()
+        if not started:
             self.continue_card.pack_forget()
             return
-        h = max(self.hist.values(), key=lambda h: h["ts"])
+        h = started[0]
         m = h["media"]
         cached = self._cc_posters.get(m["id"])
         if cached:
@@ -1115,6 +1134,12 @@ class App(tk.Tk):
                      font=("Segoe UI Semibold", 10)).pack(fill="x", pady=(8, 0))
             f.sub = tk.Label(f, bg=BG, anchor="w", font=("Segoe UI", 9), **self._card_text(m))
             f.sub.pack(fill="x")
+            if self.heading["text"] == "Continue watching":
+                x = tk.Label(f.sub, text="✕", bg=BG, fg=DIM, font=("Segoe UI Symbol", 10), padx=6, cursor="hand2")
+                x.place(relx=1, rely=0.5, anchor="e")
+                x.bind("<Button-1>", lambda e, i=i: self._remove_started(i))
+                x.bind("<Enter>", lambda e, x=x: x.configure(fg=BAD))
+                x.bind("<Leave>", lambda e, x=x: x.configure(fg=DIM))
             f.pic = pic
             frames.append(f)
             self.cards.append(f)
@@ -1379,7 +1404,7 @@ class App(tk.Tk):
     def _back(self):
         if self.heading["text"] == "Your bookmarks" and {str(m["id"]) for m in self.items} != set(self.marks):
             self.show_bookmarks()  # this show's star was changed
-        elif self.heading["text"] == "Continue watching" and self.items[0]["id"] != max(self.hist.values(), key=lambda h: h["ts"])["media"]["id"]:
+        elif self.heading["text"] == "Continue watching" and self.items[0]["id"] != self._started()[0]["media"]["id"]:
             self.show_watching()  # this show was just watched: it belongs at the front now
         else:
             self._show_browse()

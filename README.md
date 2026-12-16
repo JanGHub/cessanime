@@ -22,7 +22,8 @@ It then starts the app and adds a **CessAnime** shortcut to your desktop and Sta
 - Click a poster to open its page: a synopsis, watched progress, and every episode listed top to bottom.
   Click an episode to play it. **SUB / DUB** next to Play switches between Japanese and English audio. On DUB, episodes without an
   English dub are greyed out.
-- The **Continue watching** card in the top bar lists every show you have started, the latest first. An episode counts as watched
+- The **Continue watching** card in the top bar lists every show you have started, the latest first. The **✕** under a poster takes
+  a show off that list; your watched episodes are kept, and starting an episode puts it back. An episode counts as watched
   when you close the player past 80%. The next time you open a show, Play already points at the one to watch next.
 - Long shows are split into blocks of 100 episodes, with buttons above the list.
 - **Fast start:** the app looks up the stream before you press Play: for the episode Play points at, the one under the mouse,

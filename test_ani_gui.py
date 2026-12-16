@@ -79,6 +79,9 @@ assert (1, 3) not in app.dubs  # asked again next time
 app.dub = False
 assert not g.App._no_dub(app, SHOW, 2)
 
+app.hist = {"1": {"ts": 1}, "2": {"ts": 3, "hidden": True}, "3": {"ts": 2}}
+assert [h["ts"] for h in g.App._started(app)] == [2, 1]
+
 with tempfile.TemporaryDirectory() as d:
     mine, g.__file__ = g.__file__, str(Path(d) / "ani_gui.py")
     Path(g.__file__).write_bytes(b"a\r\nb")
