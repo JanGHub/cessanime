@@ -13,13 +13,15 @@ irm https://raw.githubusercontent.com/JanGHub/cessanime/main/install.ps1 | iex
 
 The first run installs what it needs (git, mpv, fzf, ffmpeg, yt-dlp, ani-cli, Python) with
 [scoop](https://scoop.sh) into your user folder, so it takes a few minutes and downloads a few hundred MB.
-It then starts the app and adds a **CessAnime** shortcut to your desktop and Start menu. Run the same command again any time to update.
+It then starts the app and adds a **CessAnime** shortcut to your desktop and Start menu. When there is a newer version, an
+**Update** button appears at the top right: click it and the app replaces itself and restarts. Running the command again does the same.
 
 ## Use it
 
 - Type a title and press Enter. Results are sorted by popularity; the start page shows what is trending.
 - Click a poster to open its page: a synopsis, watched progress, and every episode listed top to bottom.
-  Click an episode to play it. **SUB / DUB** next to Play switches between Japanese and English audio.
+  Click an episode to play it. **SUB / DUB** next to Play switches between Japanese and English audio. On DUB, episodes without an
+  English dub are greyed out.
 - The **Continue watching** card in the top bar carries on with the show you watched last. An episode counts as watched
   when you close the player past 80%. The next time you open a show, Play already points at the one to watch next.
 - Long shows are split into blocks of 100 episodes, with buttons above the list.

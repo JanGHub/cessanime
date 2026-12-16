@@ -6,12 +6,13 @@ import base64, ctypes, io, json, os, queue, re, shutil, subprocess, tempfile, te
 from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
-from tkinter import ttk
+from tkinter import messagebox, ttk
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageTk
 
 # --- palette ---
 BG, SURF, SURF2, LINE = "#0d0d12", "#16161f", "#202030", "#2c2c40"
 FG, DIM, ACC, ACC2, BAD = "#f1f1f7", "#9494ab", "#8b5cf6", "#ec4899", "#ff6b81"
+OFF = "#5c5c70"  # text of something you can't pick
 W, H, GAP = 170, 245, 16                      # poster size, spacing between cards
 
 # --- ani-cli plumbing ---
@@ -211,6 +212,26 @@ SITE = "https://zokoanime.video"
 def fetch(url, ref=""):
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": ref})
     return urllib.request.urlopen(req, timeout=15).read()
+
+
+REPO = "https://raw.githubusercontent.com/JanGHub/cessanime/main/"
+
+
+def update_available():
+    me = Path(__file__)
+    if me.with_name(".git").exists():
+        return False  # the project folder: it differs because it is ahead of GitHub
+    return fetch(REPO + me.name).replace(b"\r\n", b"\n") != me.read_bytes().replace(b"\r\n", b"\n")
+
+
+def install_update():
+    """Runs the installer unseen. It replaces the program file and starts the new version, which closes this window."""
+    env = {**os.environ, "ANI_GUI_DIR": str(Path(__file__).parent), "ANI_GUI_NO_SHORTCUT": "1"}  # shortcuts are there already
+    p = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                        f"try {{ irm {REPO}install.ps1 | iex }} catch {{ Write-Host \"@@$_\"; exit 1 }}"], env=env, timeout=900,
+                       stdin=subprocess.DEVNULL, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    if p.returncode:
+        raise RuntimeError(p.stdout.decode("utf-8", "replace").rpartition("@@")[2].strip()[:500] or "the installer stopped")
 
 
 @lru_cache(None)
@@ -560,6 +581,8 @@ ROWH = 96  # episode row height (tall enough to hold the bigger thumbnail)
 def row_base(w, kind, hover):  # the slow part of a row, the same for every episode of that kind
     if kind == "watched":
         return blob(w, ROWH, 20, grad=("#a07bff", "#f472b6") if hover else (ACC, ACC2))
+    if kind == "nodub":
+        return blob(w, ROWH, 20, fill=SURF)
     return blob(w, ROWH, 20, fill=LINE if hover else SURF2, outline=ACC if kind == "next" else None)
 
 
@@ -571,11 +594,11 @@ def thumb_mask():
 
 
 def episode_row_image(w, n, kind, hover, thumb=None):
-    """A full-width episode row: 'watched' (gradient fill + check), 'next' (accent ring, up next), 'plain'.
+    """A full-width episode row: 'watched' (gradient fill + check), 'next' (accent ring, up next), 'plain', 'nodub' (greyed out).
     thumb, if given, is a PIL image (real episode art or a fallback poster crop), shown with a play/check
     badge baked into it so it reads as a clickable preview rather than a flat icon."""
     img = row_base(w, kind, hover).copy()
-    fg = DIM if kind == "plain" else FG
+    fg = {"plain": DIM, "nodub": OFF}.get(kind, FG)
 
     tx = 28
     if thumb is not None:
@@ -584,13 +607,16 @@ def episode_row_image(w, n, kind, hover, thumb=None):
         t = thumb.resize((tw, th), Image.LANCZOS)
         if kind == "watched":
             t = ImageEnhance.Brightness(t).enhance(0.55)  # dim the ones already seen
+        elif kind == "nodub":
+            t = ImageEnhance.Brightness(t.convert("L")).enhance(0.4)
         ov = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
         d = ImageDraw.Draw(ov)
         cx, cy, r = tw / 2, th / 2, min(tw, th) * 0.27
-        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(12, 12, 18, 170))
+        if kind != "nodub":
+            d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(12, 12, 18, 170))
         if kind == "watched":
             d.text((cx, cy), "✓", font=symbol(int(r * 1.3)), fill=(255, 255, 255, 235), anchor="mm")
-        else:
+        elif kind != "nodub":
             tr = r * 0.48
             d.polygon([(cx - tr * 0.6, cy - tr), (cx - tr * 0.6, cy + tr), (cx + tr * 1.15, cy)], fill=(255, 255, 255, 235))
         t = Image.alpha_composite(t.convert("RGBA"), ov).convert("RGB")
@@ -602,6 +628,8 @@ def episode_row_image(w, n, kind, hover, thumb=None):
         ImageDraw.Draw(img).text((w - 30, ROWH // 2), "✓", font=symbol(18), fill=fg, anchor="mm")
     elif kind == "next":
         text_on(img, (w - 24, ROWH // 2 - 1), "Up next", font(11, True), ACC2, "rm")
+    elif kind == "nodub":
+        text_on(img, (w - 24, ROWH // 2 - 1), "No dub yet", font(11, True), fg, "rm")
     return img
 
 
@@ -689,6 +717,7 @@ class App(tk.Tk):
         self.playing, self.closing = 0, False
         self.ep_page, self.ep_imgs, self._rl = None, {}, None  # open show: chosen block of episodes, its thumbnails, resize timer
         self.dub = False  # kept here because the switch is rebuilt with every show page
+        self.dubs = {}  # (show id, episode) -> (timestamp, has a dub; None while that is being looked up)
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._style()
         self._top()
@@ -700,6 +729,38 @@ class App(tk.Tk):
         self.deiconify()
         self.after(30, self._pump)
         self.search()
+        self.pool.submit(self._check_update)
+
+    def _check_update(self):
+        try:
+            if update_available():
+                Q.put(("update", None, None))
+        except Exception:
+            pass  # offline: the next start checks again
+
+    def _on_update(self, error):
+        self._update_pill("Update", self._update)
+        if error:
+            messagebox.showerror("CessAnime", "The update did not work, you still have the old version.\n\n" + error, parent=self)
+
+    def _update_pill(self, text, cmd):
+        if self.update_pill:
+            self.update_pill.destroy()
+        self.update_pill = Pill(self.bookmarks_pill.master, text, cmd, style="accent")
+        self.update_pill.pack(side="right", padx=(10, 0), before=self.bookmarks_pill)  # = right of it
+
+    def _update(self):
+        if self.playing:  # the restart would lose that this episode was watched
+            messagebox.showinfo("CessAnime", "Please close the player first, then update.", parent=self)
+            return
+        self._update_pill("Updating…", lambda: None)
+
+        def work():
+            try:
+                install_update()
+            except Exception as e:
+                Q.put(("update", None, str(e)))
+        threading.Thread(target=work, daemon=True).start()
 
     def _close(self):
         if self.playing and not self.closing:  # stay in the background until the player closes, to still note the episode as watched
@@ -737,7 +798,9 @@ class App(tk.Tk):
         name.pack(side="left", padx=(10, 24))
         for w in (logo, name):
             w.bind("<Button-1>", lambda e: self.go_home())
-        Pill(bar, "Bookmarks", self.show_bookmarks).pack(side="right")
+        self.update_pill = None  # only there when GitHub has another version
+        self.bookmarks_pill = Pill(bar, "Bookmarks", self.show_bookmarks)
+        self.bookmarks_pill.pack(side="right")
         self.continue_card = ContinueCard(bar, self.continue_watching)
         self.search_bar = SearchBar(bar, self.search)
         self.search_bar.pack(side="left", fill="x", expand=True, padx=(0, 16))
@@ -830,6 +893,50 @@ class App(tk.Tk):
     def _set_dub(self, dub):
         self.dub = dub
         self._schedule_prefetch()
+        for n in self.ep_rows:
+            self._on_dub((self.open_show["id"], n))
+        self._ask_dubs()
+
+    def _no_dub(self, m, n):  # only when the site said so: unknown episodes stay clickable
+        return self.dub and self.dubs.get((m["id"], n), (0, None))[1] is False
+
+    def _ask_dubs(self):  # for the episodes on screen
+        if not self.dub:
+            return
+        m, now, ask = self.open_show, time.time(), []
+        for n in self.ep_rows:
+            ts, has = self.dubs.get((m["id"], n), (0, False))
+            if has is False and now - ts > READY_TTL:  # a missing dub may have come out meanwhile
+                self.dubs[m["id"], n] = (now, None)
+                ask.append(n)
+        if ask:
+            threading.Thread(target=self._load_dubs, args=(m, ask), daemon=True).start()
+
+    def _load_dubs(self, m, eps):
+        def one(n):
+            key = (m["id"], n)
+            try:
+                if not self.dub or not self.open_show or self.open_show["id"] != m["id"]:
+                    raise LookupError("not needed any more")
+                self.dubs[key] = (time.time(), bool(player_config(mal, n, True)))
+                Q.put(("dub", None, key))
+            except Exception:
+                del self.dubs[key]  # still unknown: ask again next time
+        try:
+            mal = mal_id(m)
+        except Exception:
+            mal = None
+        if not mal:
+            for n in eps:
+                del self.dubs[m["id"], n]
+            return
+        with ThreadPoolExecutor(8) as pool:
+            pool.map(one, eps)
+
+    def _on_dub(self, key):
+        lbl = self.ep_rows.get(key[1])
+        if lbl and self.open_show and self.open_show["id"] == key[0] and lbl.grey != self._no_dub(self.open_show, key[1]):
+            self._draw_row(lbl)
 
     def _schedule_prefetch(self, ep=None):  # debounce: only look up once the user stops hovering around
         self._pf_ep = ep or self.cur
@@ -921,6 +1028,8 @@ class App(tk.Tk):
     def _start_play(self, m, n):
         if self.starting == (m["id"], n, self.dub):
             return  # double click, or it is already on its way
+        if self._no_dub(m, n):
+            return self._on_status((m["id"], f"Failed: there is no English dub of episode {n} (yet)"))
         self.starting = (m["id"], n, self.dub)
         self.cur = (m, n)
         if self.status:
@@ -1189,10 +1298,9 @@ class App(tk.Tk):
         frames = []
         for n in range(page * EP_PAGE + 1, min(count, (page + 1) * EP_PAGE) + 1):
             kind = "watched" if n in watched else ("next" if n == next_ep else "plain")
-            thumb = self.ep_imgs.get(n)
-            img = ImageTk.PhotoImage(episode_row_image(w, n, kind, False, thumb))
-            lbl = tk.Label(fc.tiles, image=img, bg=BG, bd=0, cursor="hand2")
-            lbl.img, lbl.hover_img, lbl.kind, lbl.w, lbl.n, lbl.thumb = img, None, kind, w, n, thumb
+            lbl = tk.Label(fc.tiles, bg=BG, bd=0)
+            lbl.kind, lbl.w, lbl.n, lbl.thumb = kind, w, n, self.ep_imgs.get(n)
+            self._draw_row(lbl)
             lbl.bind("<Button-1>", lambda e, n=n: self._start_play(m, n))
             lbl.bind("<Button-3>", lambda e, n=n: download(self, m, n))
             lbl.bind("<Enter>", lambda e, lbl=lbl: self._row_hover(lbl, m, True))
@@ -1201,6 +1309,7 @@ class App(tk.Tk):
             self.ep_rows[n] = lbl
         fc.set_tiles(frames)
         self.pool.submit(self._load_ep_thumbs, m, [n for n in self.ep_rows if n not in self.ep_imgs], dgen)
+        self._ask_dubs()
 
     def _pick_page(self, i):
         self.ep_page = i
@@ -1237,11 +1346,17 @@ class App(tk.Tk):
         if not lbl:
             return
         lbl.thumb = self.ep_imgs[n] = img
-        lbl.img = ImageTk.PhotoImage(episode_row_image(lbl.w, lbl.n, lbl.kind, False, img))
-        lbl.hover_img = None  # rebuilt lazily next hover, now with the thumbnail
-        lbl.configure(image=lbl.img)
+        self._draw_row(lbl)
+
+    def _draw_row(self, lbl):
+        lbl.grey = self._no_dub(self.open_show, lbl.n)
+        lbl.img = ImageTk.PhotoImage(episode_row_image(lbl.w, lbl.n, "nodub" if lbl.grey else lbl.kind, False, lbl.thumb))
+        lbl.hover_img = None  # rebuilt lazily next hover
+        lbl.configure(image=lbl.img, cursor="arrow" if lbl.grey else "hand2")
 
     def _row_hover(self, lbl, m, on):
+        if lbl.grey:
+            return
         if on:
             if lbl.hover_img is None:
                 lbl.hover_img = ImageTk.PhotoImage(episode_row_image(lbl.w, lbl.n, lbl.kind, True, lbl.thumb))

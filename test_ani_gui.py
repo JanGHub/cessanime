@@ -1,6 +1,7 @@
 """Offline checks: stream choice (sub/dub, missing episodes, server outage) and that saved data survives. Run: python test_ani_gui.py"""
 import base64, json, tempfile
 from pathlib import Path
+from types import SimpleNamespace
 import ani_gui as g
 
 MASTER = """#EXTM3U
@@ -63,6 +64,30 @@ assert "0:a:0" in g.download_args(play(True, MUXED))[0]
 for out in (0, 1, 2, 12, 1180):
     g.player_config = lambda mal, ep, dub: ep <= out
     assert g.latest_real_episode(SHOW) == out
+
+def lookup(mal, ep, dub):
+    if ep == 3:
+        raise OSError("offline")
+    return ep == 1
+
+
+g.player_config = lookup
+app = SimpleNamespace(dub=True, open_show=SHOW, dubs={(1, n): (0, None) for n in (1, 2, 3)})
+g.App._load_dubs(app, SHOW, [1, 2, 3])
+assert [g.App._no_dub(app, SHOW, n) for n in (1, 2, 3)] == [False, True, False]  # only a sure "no" greys a row out
+assert (1, 3) not in app.dubs  # asked again next time
+app.dub = False
+assert not g.App._no_dub(app, SHOW, 2)
+
+with tempfile.TemporaryDirectory() as d:
+    mine, g.__file__ = g.__file__, str(Path(d) / "ani_gui.py")
+    Path(g.__file__).write_bytes(b"a\r\nb")
+    for online, newer in ((b"a\nb", False), (b"a\nc", True)):
+        g.fetch = lambda url: online
+        assert g.update_available() == newer
+    (Path(d) / ".git").mkdir()
+    assert not g.update_available()  # never offer to replace unpushed work
+    g.__file__ = mine
 
 with tempfile.TemporaryDirectory() as d:
     f = Path(d) / "h.json"
