@@ -711,12 +711,15 @@ class FlowCanvas(tk.Frame):
         self.win = self.canvas.create_window((0, 0), window=inner, anchor="nw")
         inner.bind("<Configure>", lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", self._resized)
-        self.canvas.bind("<Enter>", lambda e: self.canvas.bind_all("<MouseWheel>", self._wheel))
-        self.canvas.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
+        sb.bind("<MouseWheel>", lambda e: self.wheel(e.delta) or "break")  # not tk's own step on top
+        self.turned = 0
 
-    def _wheel(self, e):
+    def wheel(self, delta):
+        self.turned -= delta  # touchpads and fine wheels send many small steps instead of one of 120
+        steps = int(self.turned / 60)
+        self.turned -= steps * 60
         if self.canvas.yview() != (0.0, 1.0):  # everything fits: tk would push it around
-            self.canvas.yview_scroll(-e.delta // 120 * 2, "units")
+            self.canvas.yview_scroll(steps, "units")
 
     def _resized(self, e):
         self.canvas.itemconfigure(self.win, width=e.width)
@@ -785,6 +788,8 @@ class App(tk.Tk):
         self.dub = False  # kept here because the switch is rebuilt with every show page
         self.dubs = {}  # (show id, episode) -> (timestamp, has a dub; None while that is being looked up)
         self.protocol("WM_DELETE_WINDOW", self._close)
+        # always the page that is open, wherever the mouse is: pages are rebuilt under it, so enter/leave can't be relied on
+        self.bind_all("<MouseWheel>", lambda e: (self.fc if self.open_show else self.grid_fc).wheel(e.delta))
         self._style()
         self._top()
         self._body()
