@@ -471,7 +471,7 @@ def continue_card_image(poster, title, ep, hover):
 
 
 class ContinueCard(tk.Label):
-    """Replaces separate Continue/History buttons: shows the most recently watched show; click to jump back in."""
+    """Replaces separate Continue/History buttons: shows the most recently watched show; click to list all started ones."""
     def __init__(self, parent, cmd):
         super().__init__(parent, bg=BG, bd=0, cursor="hand2")
         self.n_img = self.h_img = None
@@ -801,7 +801,7 @@ class App(tk.Tk):
         self.update_pill = None  # only there when GitHub has another version
         self.bookmarks_pill = Pill(bar, "Bookmarks", self.show_bookmarks)
         self.bookmarks_pill.pack(side="right")
-        self.continue_card = ContinueCard(bar, self.continue_watching)
+        self.continue_card = ContinueCard(bar, self.show_watching)
         self.search_bar = SearchBar(bar, self.search)
         self.search_bar.pack(side="left", fill="x", expand=True, padx=(0, 16))
         self.search_bar.entry.focus()
@@ -830,6 +830,10 @@ class App(tk.Tk):
     def show_bookmarks(self):
         marked = sorted(self.marks.values(), key=lambda b: -b["ts"])
         self.load(lambda: [b["media"] for b in marked], "Your bookmarks")
+
+    def show_watching(self):
+        started = sorted(self.hist.values(), key=lambda h: -h["ts"])
+        self.load(lambda: [h["media"] for h in started], "Continue watching")
 
     def load(self, fetch, heading, cache=None):
         """fetch() -> list of media. cache = (read, write): show the cached list at once, then refresh it in the background."""
@@ -1045,11 +1049,6 @@ class App(tk.Tk):
 
     def _resume_ep(self, m, h):
         return resume_ep(m, h, self.real_eps.get(m["id"], (0, None))[1])
-
-    def continue_watching(self):
-        m = max(self.hist.values(), key=lambda h: h["ts"])["media"]
-        self.open_detail(m)
-        self._start_play(*self.cur)
 
     def _refresh_continue_card(self):
         if not self.hist:
@@ -1380,6 +1379,8 @@ class App(tk.Tk):
     def _back(self):
         if self.heading["text"] == "Your bookmarks" and {str(m["id"]) for m in self.items} != set(self.marks):
             self.show_bookmarks()  # this show's star was changed
+        elif self.heading["text"] == "Continue watching" and self.items[0]["id"] != max(self.hist.values(), key=lambda h: h["ts"])["media"]["id"]:
+            self.show_watching()  # this show was just watched: it belongs at the front now
         else:
             self._show_browse()
 
