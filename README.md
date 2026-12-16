@@ -3,18 +3,18 @@
 A modern desktop window for [ani-cli](https://github.com/pystardust/ani-cli): browse trending anime with posters,
 open a show's page, pick an episode, play it in mpv, and let it remember what you watched and where you stopped.
 
-## Run it (Windows 10/11, nothing else needed)
+## Install it (Windows 10/11, 64 bit)
 
-Open **PowerShell** (a normal window, not "as administrator") and paste:
+Download **[CessAnime-Setup.exe](https://github.com/JanGHub/cessanime/releases/latest/download/CessAnime-Setup.exe)** and run it.
+Everything it needs is inside. If Windows says "Windows protected your PC", click "More info", then "Run anyway": the program is not signed.
+
+Or paste this into **PowerShell** (a normal window, not "as administrator"), it does the same:
 
 ```powershell
 irm https://raw.githubusercontent.com/JanGHub/cessanime/main/install.ps1 | iex
 ```
 
-The first run installs what it needs (git, mpv, fzf, ffmpeg, yt-dlp, ani-cli, Python) with
-[scoop](https://scoop.sh) into your user folder, so it takes a few minutes and downloads a few hundred MB.
-It then starts the app and adds a **CessAnime** shortcut to your desktop and Start menu. When there is a newer version, an
-**Update** button appears at the top right: click it and the app replaces itself and restarts. Running the command again does the same.
+When there is a newer version, an **Update** button appears at the top right: click it and the app replaces itself and restarts.
 
 ## Use it
 
@@ -36,7 +36,7 @@ It then starts the app and adds a **CessAnime** shortcut to your desktop and Sta
 - **Download** saves the episode Play points at, in the chosen language, to `Downloads\CessAnime`; the show's page tells how far it is. Right-click any episode in the list to download that one.
 - Click the logo to get back to the start page.
 
-Your history, bookmarks and likes are stored next to the app in `%LOCALAPPDATA%\CessAnime` (`ani_gui_history.json`, `ani_gui_bookmarks.json`, `ani_gui_ratings.json`).
+Your history, bookmarks and likes are stored in `%LOCALAPPDATA%\CessAnime` (`ani_gui_history.json`, `ani_gui_bookmarks.json`, `ani_gui_ratings.json`).
 Covers and the last trending list are cached in its `cache` folder, so the app opens fast after the first start.
 
 ## Notes
@@ -45,4 +45,11 @@ Covers and the last trending list are cached in its `cache` folder, so the app o
 - Not every episode has an English dub (a few have only the dub); the app then says so. Now and then the site labels one wrongly.
 - For an airing show, the list corrects itself to the episodes that are really out a few seconds after you open the page.
 - Only one window runs at a time: starting the app again brings the open one to the front.
-- To remove it: delete `%LOCALAPPDATA%\CessAnime` and the two shortcuts. `scoop uninstall ani-cli mpv fzf yt-dlp ffmpeg` removes the tools.
+- To remove it: Windows settings, Apps, CessAnime, Uninstall. Your history stays in `%LOCALAPPDATA%\CessAnime`, delete that folder to remove it too.
+  If you had the old version: `scoop uninstall ani-cli mpv fzf yt-dlp ffmpeg` removes the tools it needed.
+
+## Publish a new version
+
+1. `pip install pillow pyinstaller`, then `python packaging/build.py 1.0.2` (a new number every time). This makes `build/CessAnime-Setup.exe`.
+2. Commit and push.
+3. `gh release create v1.0.2 build/CessAnime-Setup.exe build/version.txt`. From now on the Update button offers it to everyone.

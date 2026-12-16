@@ -307,7 +307,7 @@ def update_available():
 
 
 def install_update():
-    """For an installed script: runs install.ps1 unseen. It replaces the file, closes this window and starts the new version."""
+    """For an installed script: runs install.ps1 unseen. It installs the real program, which replaces this one."""
     env = {**os.environ, "ANI_GUI_DIR": str(HERE), "ANI_GUI_NO_SHORTCUT": "1"}  # shortcuts are there already
     p = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
                         f"try {{ irm {REPO}install.ps1 | iex }} catch {{ Write-Host \"@@$_\"; exit 1 }}"], env=env, timeout=900,
@@ -1686,15 +1686,14 @@ def fail(msg):  # started by the shortcut there is no console to print to
     raise SystemExit(1)
 
 
-def use_running(replace):
-    """-> True if a window is open already (then brought to the front): two would overwrite each other's watch history.
-    After an update the open window is the old version: replace = close it."""
+def use_running():
+    """-> True if a window is open already (then brought to the front): two would overwrite each other's watch history."""
     user32 = ctypes.windll.user32
     for _ in range(50):
         hwnd = user32.FindWindowW("TkTopLevel", "CessAnime")
         if not hwnd:
             return False
-        if user32.IsWindowVisible(hwnd) and not replace:
+        if user32.IsWindowVisible(hwnd):
             if user32.IsIconic(hwnd):
                 user32.ShowWindow(hwnd, 9)  # restore
             user32.SetForegroundWindow(hwnd)
@@ -1710,7 +1709,7 @@ if __name__ == "__main__":
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("JanGHub.CessAnime")  # own taskbar icon, not python's
     except Exception:
         pass
-    if use_running("--replace" in sys.argv):
+    if use_running():
         raise SystemExit
     try:
         DATA.mkdir(exist_ok=True)
