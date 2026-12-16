@@ -440,6 +440,7 @@ def text_on(img, xy, text, f, fill, anchor="la"):
     ImageDraw.Draw(img).text(xy, text, font=f, fill=fill, anchor=anchor)
 
 
+@lru_cache(256)
 def pill_image(text, w, h, style, hover, bg):
     if style == "accent":
         img = blob(w, h, h // 2, grad=("#a07bff", "#f472b6") if hover else (ACC, ACC2), bg=bg)
@@ -740,7 +741,8 @@ class FlowCanvas(tk.Frame):
         self.tile_w, self.gap, self.cols, self.n, self.vertical = tile_w, gap, 0, 0, vertical
         self.canvas = tk.Canvas(self, bg=BG, highlightthickness=0)
         sb = ttk.Scrollbar(self, style="Slim.Vertical.TScrollbar", command=self.canvas.yview)
-        self.canvas.configure(yscrollcommand=sb.set)
+        self.on_view = lambda: None  # called whenever another part is visible
+        self.canvas.configure(yscrollcommand=lambda *a: (sb.set(*a), self.on_view()))
         sb.pack(side="right", fill="y")
         self.canvas.pack(side="left", fill="both", expand=True)
         inner = tk.Frame(self.canvas, bg=BG)
@@ -788,6 +790,10 @@ class FlowCanvas(tk.Frame):
         if self.cols:
             self._layout()
 
+    def destroy(self):
+        self._frames = []  # they point back here: the circle would keep every closed page with its images in memory
+        super().destroy()
+
     def drop(self, frame):
         self._frames.remove(frame)
         frame.destroy()
@@ -826,6 +832,7 @@ class App(tk.Tk):
         self.playing, self.closing = 0, False
         self.downloads = {}  # running ffmpeg -> the unfinished file it writes
         self.ep_page, self.ep_imgs, self._rl = None, {}, None  # open show: chosen block of episodes, its thumbnails, resize timer
+        self.hero_for = None  # (show id, width) the big header picture was made for
         self.dub = False  # kept here because the switch is rebuilt with every show page
         self.dubs = {}  # (show id, episode) -> (timestamp, has a dub; None while that is being looked up)
         self.protocol("WM_DELETE_WINDOW", self._close)
@@ -1009,7 +1016,7 @@ class App(tk.Tk):
         else:
             self.rates[k] = like
         save_json(RATE_FILE, self.rates)
-        self._refresh_tiles()  # the thumbs on the show page itself
+        self._draw_toggles()
 
     def _rate_card(self, i, like):
         self.rate(self.items[i], like)
@@ -1148,7 +1155,7 @@ class App(tk.Tk):
 
     def _on_dub(self, key):
         lbl = self.ep_rows.get(key[1])
-        if lbl and self.open_show and self.open_show["id"] == key[0] and lbl.grey != self._no_dub(self.open_show, key[1]):
+        if lbl and lbl.img and self.open_show and self.open_show["id"] == key[0] and lbl.grey != self._no_dub(self.open_show, key[1]):
             self._draw_row(lbl)
 
     def _schedule_prefetch(self, ep=None):  # debounce: only look up once the user stops hovering around
@@ -1396,7 +1403,7 @@ class App(tk.Tk):
             self.marks[k] = {"media": m, "ts": time.time()}
         save_json(MARK_FILE, self.marks)
         self._redraw_card(m)
-        self._refresh_tiles()  # refresh the star on the show page itself
+        self._draw_toggles()
 
     def open_detail(self, m):
         self.dgen += 1  # invalidates any in-flight hero/thumbnail fetch from the page being replaced
@@ -1416,6 +1423,7 @@ class App(tk.Tk):
         self.detail_host.pack(fill="both", expand=True)
         self.update_idletasks()
         self.fc, self.page_w = fc, fc.canvas.winfo_width()
+        fc.on_view = self._draw_visible
         fc.canvas.itemconfigure(fc.win, width=self.page_w)
         fc.canvas.bind("<Configure>", self._page_resized, add="+")
         self._build_header(fc.header, m, h, dgen, self.page_w)
@@ -1456,28 +1464,30 @@ class App(tk.Tk):
         dgen, pil, m, title, w = data
         if dgen != self.dgen:
             return  # user moved to a different show's page before the poster arrived
-        self.hero = ImageTk.PhotoImage(hero_image(pil, m, title, w))
+        self.hero, self.hero_for = ImageTk.PhotoImage(hero_image(pil, m, title, w)), (m["id"], w)
         self.hero_label.configure(image=self.hero)
 
     def _build_header(self, parent, m, h, dgen, w):
         title = m["title"]["english"] or m["title"]["romaji"]
         Pill(parent, "←  Back", self._back, style="ghost").pack(anchor="w", pady=(0, 14))
 
-        idx = next((i for i, it in enumerate(self.items) if it["id"] == m["id"]), None)
-        pil = self.pils[idx] if idx is not None and idx < len(self.pils) and self.pils[idx] else None
-        if pil is None:
-            # not already cached from the browse grid (e.g. opened straight from Continue Watching): don't block
-            # the UI thread on a network fetch here, show a placeholder and swap the real poster in once it lands.
-            pil = Image.new("RGB", (W, H), SURF2)
+        if self.hero_for != (m["id"], w):  # else it is still there from before this page was rebuilt
+            pil = next((p for it, p in zip(self.items, self.pils) if it["id"] == m["id"]), None)
+            if pil:
+                self.hero_for = (m["id"], w)
+            else:
+                # not already cached from the browse grid (e.g. opened straight from Continue Watching): don't block
+                # the UI thread on a network fetch here, show a placeholder and swap the real poster in once it lands.
+                pil, self.hero_for = Image.new("RGB", (W, H), SURF2), None
 
-            def job():
-                try:
-                    real_pil = cover(m)
-                except Exception:
-                    return
-                Q.put(("hero", None, (dgen, real_pil, m, title, w)))
-            self.pool.submit(job)
-        self.hero = ImageTk.PhotoImage(hero_image(pil, m, title, w))
+                def job():
+                    try:
+                        real_pil = cover(m)
+                    except Exception:
+                        return
+                    Q.put(("hero", None, (dgen, real_pil, m, title, w)))
+                self.pool.submit(job)
+            self.hero = ImageTk.PhotoImage(hero_image(pil, m, title, w))
         self.hero_label = tk.Label(parent, image=self.hero, bg=BG, bd=0)
         self.hero_label.pack(fill="x")
 
@@ -1485,10 +1495,9 @@ class App(tk.Tk):
         row.pack(fill="x", pady=(16, 4))
         Pill(row, f"▶  Play episode {self.cur[1]}", lambda: self._start_play(m, self.cur[1]), h=48, style="accent").pack(side="left")
         SubDub(row, self.dub, self._set_dub).pack(side="left", padx=(10, 0))
-        Pill(row, "★" if str(m["id"]) in self.marks else "☆", lambda: self.toggle_mark(m), w=48, h=48, style="solid").pack(side="left", padx=10)
-        for text, like in (("👍", True), ("👎", False)):
-            Pill(row, text, lambda like=like: self.rate(m, like), w=48, h=48,
-                 style="accent" if self.rates.get(str(m["id"])) is like else "solid").pack(side="left", padx=(0, 10))
+        self.toggles = tk.Frame(row, bg=BG)
+        self.toggles.pack(side="left", padx=(10, 0))
+        self._draw_toggles()
         Pill(row, "Download", lambda: download(self, m, self.cur[1]), h=48, style="ghost").pack(side="left")
 
         if h and h["watched"]:
@@ -1504,6 +1513,18 @@ class App(tk.Tk):
         self.status = tk.Label(parent, text="", bg=BG, fg=DIM, wraplength=min(w, 900), justify="left", font=("Segoe UI", 9))
         self.status.pack(anchor="w", pady=(0, 10))
         tk.Label(parent, text="EPISODES", bg=BG, fg=DIM, font=("Segoe UI Semibold", 10)).pack(anchor="w", pady=(4, 10))
+
+    def _draw_toggles(self):  # star and thumbs of the open show page, alone: building the whole page again takes 0.2 s
+        if not self.open_show:
+            return
+        m = self.open_show
+        old = self.toggles.winfo_children()
+        Pill(self.toggles, "★" if str(m["id"]) in self.marks else "☆", lambda: self.toggle_mark(m), w=48, h=48, style="solid").grid(row=0, column=0, padx=(0, 10))
+        for i, (text, like) in enumerate((("👍", True), ("👎", False)), 1):
+            Pill(self.toggles, text, lambda like=like: self.rate(m, like), w=48, h=48,
+                 style="accent" if self.rates.get(str(m["id"])) is like else "solid").grid(row=0, column=i, padx=(0, 10))
+        for w in old:
+            w.destroy()  # last, so the buttons don't flicker
 
     def _build_tiles(self, fc, m, h, real, dgen, w):
         watched = set(h["watched"]) if h else set()
@@ -1523,12 +1544,12 @@ class App(tk.Tk):
                      style="accent" if i == page else "ghost").grid(row=i // (w // 118), column=i % (w // 118), padx=(0, 8), pady=4)
 
         self.ep_rows = {}
+        self.blank = ImageTk.PhotoImage(row_base(w, "plain", False))  # rows get their own image once they are visible
         frames = []
         for n in range(page * EP_PAGE + 1, min(count, (page + 1) * EP_PAGE) + 1):
             kind = "watched" if n in watched else ("next" if n == next_ep else "plain")
-            lbl = tk.Label(fc.tiles, bg=BG, bd=0)
-            lbl.kind, lbl.w, lbl.n, lbl.thumb = kind, w, n, self.ep_imgs.get(n)
-            self._draw_row(lbl)
+            lbl = tk.Label(fc.tiles, image=self.blank, bg=BG, bd=0)
+            lbl.kind, lbl.w, lbl.n, lbl.thumb, lbl.img, lbl.grey = kind, w, n, self.ep_imgs.get(n), None, False
             lbl.bind("<Button-1>", lambda e, n=n: self._start_play(m, n))
             lbl.bind("<Button-3>", lambda e, n=n: download(self, m, n))
             lbl.bind("<Enter>", lambda e, lbl=lbl: self._row_hover(lbl, m, True))
@@ -1564,7 +1585,7 @@ class App(tk.Tk):
                     img = fallback_thumb(poster, n)
             except Exception:
                 continue  # that one row just stays without a thumbnail
-            Q.put(("epthumb", None, (dgen, n, img)))
+            Q.put(("epthumb", None, (dgen, n, img.resize((THUMB_W, THUMB_H), Image.LANCZOS))))  # the originals are 20 times as big
 
     def _on_epthumb(self, data):
         dgen, n, img = data
@@ -1574,7 +1595,15 @@ class App(tk.Tk):
         if not lbl:
             return
         lbl.thumb = self.ep_imgs[n] = img
-        self._draw_row(lbl)
+        if lbl.img:
+            self._draw_row(lbl)
+
+    def _draw_visible(self):
+        c, pitch = self.fc.canvas, ROWH + self.fc.gap // 2 * 2
+        first = int(c.canvasy(0) - self.fc.tiles.winfo_y()) // pitch
+        for lbl in list(self.ep_rows.values())[max(0, first - 1):max(0, first + c.winfo_height() // pitch + 3)]:
+            if not lbl.img:
+                self._draw_row(lbl)
 
     def _draw_row(self, lbl):
         lbl.grey = self._no_dub(self.open_show, lbl.n)
