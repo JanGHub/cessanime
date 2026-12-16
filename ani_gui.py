@@ -440,6 +440,21 @@ def text_on(img, xy, text, f, fill, anchor="la"):
     ImageDraw.Draw(img).text(xy, text, font=f, fill=fill, anchor=anchor)
 
 
+def icon(img, points, width, fill, solid=False):
+    """Line through the points with round corners and ends, smooth (ImageDraw's own lines are jagged). solid = filled inside."""
+    s = 6
+    mask = Image.new("L", (img.width * s, img.height * s), 0)
+    d, pts = ImageDraw.Draw(mask), [(x * s, y * s) for x, y in points]
+    if solid:
+        d.polygon(pts, fill=255)
+        pts.append(pts[0])
+    d.line(pts, fill=255, width=round(width * s))
+    r = width * s / 2
+    for x, y in pts:
+        d.ellipse((x - r, y - r, x + r, y + r), fill=255)
+    img.paste(fill, (0, 0, *img.size), mask.resize(img.size, Image.LANCZOS))
+
+
 @lru_cache(256)
 def pill_image(text, w, h, style, hover, bg):
     if style == "accent":
@@ -455,13 +470,13 @@ def pill_image(text, w, h, style, hover, bg):
     elif text.startswith("▶") or text.startswith("←"):  # the UI font has no play/arrow glyph, so draw it
         label, f = text[1:].strip(), font(15, True)
         tw = f.getlength(label)
-        x0 = (w - (12 + 10 + tw)) / 2 if text[0] == "▶" else 18
+        iw = 12 if text[0] == "▶" else 6
+        x0 = (w - (iw + 10 + tw)) / 2
         if text[0] == "▶":
-            ImageDraw.Draw(img).polygon([(x0, h / 2 - 7), (x0, h / 2 + 7), (x0 + 12, h / 2)], fill=FG)
-            text_on(img, (x0 + 22, h // 2 - 1), label, f, FG, "lm")
+            icon(img, [(x0 + 1, h / 2 - 6), (x0 + 1, h / 2 + 6), (x0 + 11, h / 2)], 2, FG, solid=True)
         else:
-            ImageDraw.Draw(img).line([(x0 + 10, h / 2 - 7), (x0, h / 2), (x0 + 10, h / 2 + 7)], fill=FG, width=2, joint="curve")
-            text_on(img, (x0 + 20, h // 2 - 1), label, f, FG, "lm")
+            icon(img, [(x0 + 5, h / 2 - 5), (x0, h / 2), (x0 + 5, h / 2 + 5)], 2, FG)
+        text_on(img, (x0 + iw + 10, h // 2 - 1), label, f, FG, "lm")
     else:
         text_on(img, (w // 2, h // 2 - 1), text, font(15, True), FG, "mm")
     return img
@@ -500,9 +515,8 @@ class SearchBar(tk.Frame):
             return
         self.focused, self.size = focused, (w, h)
         img = blob(w, h, h // 2, fill=SURF, outline=ACC if focused else LINE, ow=2)
-        d = ImageDraw.Draw(img)  # magnifier icon
-        d.ellipse((20, 15, 32, 27), outline=DIM, width=2)
-        d.line((30, 25, 36, 31), fill=DIM, width=2)
+        ring = [(26 + 6 * math.cos(math.radians(a)), h / 2 - 2 + 6 * math.sin(math.radians(a))) for a in range(45, 406, 10)]
+        icon(img, [*ring, (35, h / 2 + 7)], 2, DIM)  # magnifier
         self.ph = ImageTk.PhotoImage(img)
         self.bgl.configure(image=self.ph)
         self.entry.place(x=48, y=h // 2, width=w - 76, anchor="w")
@@ -693,6 +707,20 @@ def thumb_mask():
     return mask.resize((THUMB_W, THUMB_H), Image.LANCZOS)
 
 
+@lru_cache(2)
+def thumb_badge(watched):  # check or play sign in a dark circle
+    s = 4  # drawn big and scaled down, so it is smooth
+    img = Image.new("RGBA", (THUMB_W * s, THUMB_H * s), (0, 0, 0, 0))
+    d, cx, cy, r = ImageDraw.Draw(img), THUMB_W * s / 2, THUMB_H * s / 2, THUMB_H * s * 0.27
+    d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(12, 12, 18, 170))
+    if watched:
+        d.text((cx, cy), "✓", font=symbol(int(r * 1.3)), fill=(255, 255, 255, 235), anchor="mm")
+    else:
+        tr = r * 0.48
+        d.polygon([(cx - tr * 0.6, cy - tr), (cx - tr * 0.6, cy + tr), (cx + tr * 1.15, cy)], fill=(255, 255, 255, 235))
+    return img.resize((THUMB_W, THUMB_H), Image.LANCZOS)
+
+
 def episode_row_image(w, n, kind, hover, thumb=None):
     """A full-width episode row: 'watched' (gradient fill + check), 'next' (accent ring, up next), 'plain', 'nodub' (greyed out).
     thumb, if given, is a PIL image (real episode art or a fallback poster crop), shown with a play/check
@@ -709,17 +737,8 @@ def episode_row_image(w, n, kind, hover, thumb=None):
             t = ImageEnhance.Brightness(t).enhance(0.55)  # dim the ones already seen
         elif kind == "nodub":
             t = ImageEnhance.Brightness(t.convert("L")).enhance(0.4)
-        ov = Image.new("RGBA", (tw, th), (0, 0, 0, 0))
-        d = ImageDraw.Draw(ov)
-        cx, cy, r = tw / 2, th / 2, min(tw, th) * 0.27
         if kind != "nodub":
-            d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(12, 12, 18, 170))
-        if kind == "watched":
-            d.text((cx, cy), "✓", font=symbol(int(r * 1.3)), fill=(255, 255, 255, 235), anchor="mm")
-        elif kind != "nodub":
-            tr = r * 0.48
-            d.polygon([(cx - tr * 0.6, cy - tr), (cx - tr * 0.6, cy + tr), (cx + tr * 1.15, cy)], fill=(255, 255, 255, 235))
-        t = Image.alpha_composite(t.convert("RGBA"), ov).convert("RGB")
+            t = Image.alpha_composite(t.convert("RGBA"), thumb_badge(kind == "watched")).convert("RGB")
         img.paste(t, (tx0, ty), thumb_mask())
         tx = tx0 + tw + 20
 
